@@ -24,7 +24,11 @@ from human_chat.conversation.models import (
     TurnStateError,
     TurnStatus,
 )
-from human_chat.conversation.protocol import extract_interrupt_payloads, progress_event
+from human_chat.conversation.protocol import (
+    create_pending_review,
+    extract_interrupt_payloads,
+    progress_event,
+)
 from human_chat.logging_config import get_logger
 from human_chat.session_models import now_local
 
@@ -135,12 +139,13 @@ class ConversationService:
                 }
             raise ReviewDecisionError("用户输入请求只支持回答或停止。")
 
-        if decision not in {"continue", "continue_with_input", "stop"}:
-            raise ReviewDecisionError("计划额度确认不支持该决定。")
-        resume_value = {"decision": decision}
-        if request.message is not None:
-            resume_value["message"] = request.message
-        return resume_value
+        raise ReviewDecisionError("无法识别确认请求。")
+
+    def _create_pending_review(self, payload):
+        return create_pending_review(
+            payload,
+            build_tool_review=self._application.create_tool_review,
+        )
 
     async def cancel_turn(self, turn_id: str) -> TurnStatus:
         async with self._lock:
@@ -208,7 +213,7 @@ class ConversationService:
             id=uuid4().hex,
             session_id=session_id,
             status=TurnStatus.AWAITING_REVIEW,
-            pending_review=self._application.create_pending_review(payload),
+            pending_review=self._create_pending_review(payload),
         )
         self._remember_turn(turn)
         self._active_sessions[session_id] = turn.id
@@ -368,7 +373,7 @@ class ConversationService:
                 continue
             payloads = extract_interrupt_payloads(data)
             if payloads:
-                review = self._application.create_pending_review(payloads[0])
+                review = self._create_pending_review(payloads[0])
                 continue
             for node_name, update in data.items():
                 if not isinstance(update, dict):

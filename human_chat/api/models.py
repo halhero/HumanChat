@@ -64,8 +64,6 @@ class ReviewDecisionRequest(BaseModel):
         "approve",
         "reject",
         "respond",
-        "continue",
-        "continue_with_input",
         "stop",
     ]
     message: str | None = None
@@ -80,7 +78,7 @@ class ReviewDecisionRequest(BaseModel):
 
     @model_validator(mode="after")
     def validate_required_message(self):
-        if self.decision in {"respond", "continue_with_input"} and not self.message:
+        if self.decision == "respond" and not self.message:
             raise ValueError(f"{self.decision} requires a non-empty message")
         return self
 

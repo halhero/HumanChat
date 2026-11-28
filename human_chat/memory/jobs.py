@@ -77,14 +77,6 @@ class MemoryJobs:
             )
             return job_id
 
-    def enqueue(self, *, user_id, thread_id, checkpoint_id, source_id, source_time):
-        job_id = uuid5(NAMESPACE_URL, f"memory-job:{user_id}:{source_id}").hex
-        with self._lock, self._db:
-            self._db.execute("""INSERT OR IGNORE INTO memory_jobs
-                (id,user_id,thread_id,checkpoint_id,source_id,source_time) VALUES (?,?,?,?,?,?)""",
-                (job_id, user_id, thread_id, checkpoint_id, source_id, str(source_time)))
-        return job_id
-
     def next(self):
         with self._lock:
             row = self._db.execute("""SELECT * FROM memory_jobs

@@ -483,7 +483,15 @@ def test_failed_plan_step_revises_only_remaining_work(monkeypatch):
             {"outcome": "revise", "remaining_steps": [revised]},
         ],
     )
-    app = _build_test_graph(monkeypatch, model)
+    app = _build_test_graph(
+        monkeypatch,
+        model,
+        settings=Settings(
+            memory_extraction_enabled=False,
+            plan_initial_max_steps=1,
+            plan_hard_execution_limit=3,
+        ),
+    )
 
     result = app.invoke({"question": "完成任务"})
 
@@ -496,6 +504,11 @@ def test_failed_plan_step_revises_only_remaining_work(monkeypatch):
         "尝试原方案",
         "改用替代方案",
     ]
+    replan_payload = json.loads(model.understanding_calls[2][-1].content)
+    assert replan_payload["resolved_request"] == "完成任务。"
+    assert "memory_context" in replan_payload
+    assert "tool_capabilities" in replan_payload
+    assert replan_payload["remaining_hard_budget"] == 2
 
 
 def test_blocked_plan_step_ends_without_replan(monkeypatch):
@@ -626,8 +639,6 @@ def test_review_decisions_map_to_their_own_resume_protocol():
         resume_action_count=2,
     )
     user_input = PendingReview(kind="user_input", public_payload={})
-    plan_budget = PendingReview(kind="plan_budget", public_payload={})
-
     assert ConversationService._resume_value(
         tool_review,
         ReviewDecisionRequest(decision="approve"),
@@ -637,23 +648,18 @@ def test_review_decisions_map_to_their_own_resume_protocol():
         ReviewDecisionRequest(decision="respond", message="补充内容"),
     ) == {"decisions": [{"type": "respond", "message": "补充内容"}]}
     assert ConversationService._resume_value(
-        plan_budget,
-        ReviewDecisionRequest(
-            decision="continue_with_input",
-            message="调整后继续",
-        ),
-    ) == {
-        "decision": "continue_with_input",
-        "message": "调整后继续",
-    }
-    assert ConversationService._resume_value(
-        plan_budget,
+        user_input,
         ReviewDecisionRequest(decision="stop"),
-    ) == {"decision": "stop"}
+    ) == {
+        "decisions": [{
+            "type": "reject",
+            "message": "用户选择不提供该信息并停止当前步骤。",
+        }]
+    }
     with pytest.raises(ReviewDecisionError):
         ConversationService._resume_value(
             tool_review,
-            ReviewDecisionRequest(decision="continue"),
+            ReviewDecisionRequest(decision="respond", message="不适用"),
         )
 
 
@@ -998,90 +1004,9 @@ def test_ask_user_respond_resumes_same_plan_step_once(monkeypatch, tmp_path):
             )
             assert len(snapshot.values["step_history"]) == 1
             assert snapshot.values["step_used_ask_user"] is False
-            assert snapshot.values["plan_user_context"] == []
             assert application.get_session_with_messages(session.id)[1][-1].content == (
                 "已使用你提供的名称完成处理。"
             )
-            await service.shutdown()
-
-    asyncio.run(run())
-
-
-def test_plan_budget_continue_authorizes_to_hard_limit(monkeypatch, tmp_path):
-    first_step = {
-        "instruction": "完成第一阶段",
-        "success_criteria": "第一阶段有结果",
-        "review_after": True,
-    }
-    second_step = {
-        "instruction": "完成第二阶段",
-        "success_criteria": "第二阶段有结果",
-        "review_after": False,
-    }
-    model = FakeChatModel(
-        [
-            AIMessage(content="", tool_calls=[{
-                "name": "StepResultSubmission",
-                "args": {"status": "completed", "result": "第一阶段完成。"},
-                "id": "budget-step-1",
-                "type": "tool_call",
-            }]),
-            AIMessage(content="", tool_calls=[{
-                "name": "StepResultSubmission",
-                "args": {"status": "completed", "result": "第二阶段完成。"},
-                "id": "budget-step-2",
-                "type": "tool_call",
-            }]),
-            AIMessage(content="两个阶段已完成。"),
-        ],
-        understanding_responses=[
-            {
-                "outcome": "resolved",
-                "resolved_request": "顺序完成两个阶段。",
-                "execution_mode": "plan_execute",
-            },
-            {"steps": [first_step]},
-            {"outcome": "revise", "remaining_steps": [second_step]},
-        ],
-    )
-    monkeypatch.setattr(graph_module, "create_chat_model", lambda settings: model)
-    settings = Settings(
-        openai_api_key="validation-placeholder",
-        session_dir=tmp_path / "sessions",
-        memory_path=tmp_path / "memory.sqlite",
-        checkpoint_path=tmp_path / "checkpoint.sqlite",
-        memory_extraction_enabled=False,
-        memory_semantic_enabled=False,
-        plan_initial_max_steps=1,
-        plan_hard_execution_limit=3,
-    )
-
-    async def run():
-        with open_human_chat_application(settings) as application:
-            service = ConversationService(application)
-            session = application.create_session()
-            stream = await service.start_turn(session.id, "完成两个阶段")
-            events = [event async for event in service.iter_events(stream)]
-            review = next(event for event in events if event.type == "review.required")
-            assert review.data["kind"] == "plan_budget"
-            assert review.data["completed_steps"] == 1
-            assert review.data["remaining_steps"] == ["完成第二阶段"]
-            assert review.data["hard_limit"] == 3
-
-            resumed = await service.resume_turn(
-                stream.turn_id,
-                decision=ReviewDecisionRequest(decision="continue"),
-            )
-            resumed_events = [
-                event async for event in service.iter_events(resumed)
-            ]
-            assert resumed_events[-1].type == "turn.completed"
-            snapshot = application._graph.get_state(
-                application._graph_config(session.thread_id)
-            )
-            assert snapshot.values["authorized_step_limit"] == 3
-            assert len(snapshot.values["step_history"]) == 2
-            assert snapshot.values["plan_end_reason"] == "completed"
             await service.shutdown()
 
     asyncio.run(run())

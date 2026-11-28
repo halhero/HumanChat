@@ -22,7 +22,5 @@ class ChatState(BaseModel):
     assistant_text: str = ""
     remaining_steps: list[PlanStep] = Field(default_factory=list)
     step_history: list[StepExecutionRecord] = Field(default_factory=list)
-    authorized_step_limit: int = 0
-    plan_user_context: list[str] = Field(default_factory=list)
     step_used_ask_user: bool = False
     plan_end_reason: PlanEndReason | None = None

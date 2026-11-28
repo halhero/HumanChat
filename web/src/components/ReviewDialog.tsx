@@ -1,8 +1,6 @@
 import {
   Check,
-  ListChecks,
   MessageSquareText,
-  Play,
   Send,
   ShieldAlert,
   X,
@@ -112,64 +110,6 @@ export function ReviewDialog({
       </DialogFrame>
     );
   }
-
-  return (
-    <DialogFrame
-      icon={<ListChecks size={20} aria-hidden="true" />}
-      title="继续执行计划"
-      description={`已执行 ${review.completed_steps} 次尝试，本轮硬上限为 ${review.hard_limit} 次。`}
-    >
-      <div className="review-list" aria-label="剩余步骤">
-        {review.remaining_steps.map((step, index) => (
-          <div className="review-item" key={`${index}-${step}`}>
-            <span>{step}</span>
-          </div>
-        ))}
-      </div>
-      <label className="review-dialog__input">
-        <span>可选补充</span>
-        <textarea
-          value={message}
-          onChange={(event) => setMessage(event.target.value)}
-          rows={3}
-        />
-      </label>
-      <div className="review-dialog__actions review-dialog__actions--wrap">
-        <button
-          className="secondary-button"
-          type="button"
-          onClick={() => onDecision({ decision: "stop" })}
-          disabled={submitting}
-        >
-          <X size={17} aria-hidden="true" />
-          停止任务
-        </button>
-        <button
-          className="secondary-button"
-          type="button"
-          onClick={() =>
-            onDecision({
-              decision: "continue_with_input",
-              message: normalizedMessage,
-            })
-          }
-          disabled={submitting || !normalizedMessage}
-        >
-          <MessageSquareText size={17} aria-hidden="true" />
-          补充后继续
-        </button>
-        <button
-          className="primary-button"
-          type="button"
-          onClick={() => onDecision({ decision: "continue" })}
-          disabled={submitting}
-        >
-          <Play size={17} aria-hidden="true" />
-          继续执行
-        </button>
-      </div>
-    </DialogFrame>
-  );
 }
 
 interface DialogFrameProps {

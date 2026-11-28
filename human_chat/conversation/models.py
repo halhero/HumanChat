@@ -57,7 +57,7 @@ class ConversationEvent:
 
 @dataclass(frozen=True)
 class PendingReview:
-    kind: Literal["tool", "user_input", "plan_budget"]
+    kind: Literal["tool", "user_input"]
     public_payload: dict[str, Any]
     resume_action_count: int = 1
 

@@ -11,7 +11,7 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.errors import GraphBubbleUp
 from langgraph.graph import END, START, StateGraph
-from langgraph.types import Command, interrupt
+from langgraph.types import Command
 
 from human_chat.character import Character, load_character
 from human_chat.config import Settings, load_settings
@@ -186,8 +186,6 @@ def build_graph(
             "assistant_text": "",
             "remaining_steps": [],
             "step_history": [],
-            "authorized_step_limit": 0,
-            "plan_user_context": [],
             "step_used_ask_user": False,
             "plan_end_reason": None,
         }
@@ -256,8 +254,6 @@ def build_graph(
         return {
             "remaining_steps": plan.steps,
             "step_history": [],
-            "authorized_step_limit": settings.plan_initial_max_steps,
-            "plan_user_context": [],
             "step_used_ask_user": False,
             "plan_end_reason": None,
         }
@@ -267,15 +263,12 @@ def build_graph(
     ) -> Command[Literal[
         "mark_plan_hard_limit",
         "mark_plan_completed",
-        "review_plan_budget",
         "execute_plan_step",
     ]]:
         if len(state.step_history) >= settings.plan_hard_execution_limit:
             return Command(goto="mark_plan_hard_limit")
         if not state.remaining_steps:
             return Command(goto="mark_plan_completed")
-        if len(state.step_history) >= state.authorized_step_limit:
-            return Command(goto="review_plan_budget")
         return Command(goto="execute_plan_step")
 
     def mark_plan_hard_limit(state: ChatState):
@@ -293,7 +286,6 @@ def build_graph(
                 record.model_dump() for record in state.step_history
             ],
             "memory_context": state.memory_context,
-            "plan_user_context": state.plan_user_context,
         }
         used_ask_user = False
         try:
@@ -362,13 +354,14 @@ def build_graph(
             SystemMessage(content=REPLAN_PROMPT),
             HumanMessage(content=json.dumps({
                 "resolved_request": state.resolved_request,
+                "memory_context": state.memory_context,
+                "tool_capabilities": tool_capabilities,
                 "step_history": [
                     record.model_dump() for record in state.step_history
                 ],
                 "remaining_steps": [
                     step.model_dump() for step in state.remaining_steps
                 ],
-                "plan_user_context": state.plan_user_context,
                 "remaining_hard_budget": (
                     settings.plan_hard_execution_limit
                     - len(state.step_history)
@@ -397,48 +390,6 @@ def build_graph(
             goto="summarize_plan_result",
         )
 
-    def review_plan_budget(
-        state: ChatState,
-    ) -> Command[Literal[
-        "before_plan_step",
-        "replan_or_finish",
-        "summarize_plan_result",
-    ]]:
-        response = interrupt({
-            "type": "plan_budget",
-            "completed_steps": len(state.step_history),
-            "remaining_steps": [
-                step.instruction for step in state.remaining_steps
-            ],
-            "hard_limit": settings.plan_hard_execution_limit,
-            "options": ["continue", "continue_with_input", "stop"],
-        })
-        decision = response.get("decision")
-        if decision == "continue":
-            return Command(
-                update={
-                    "authorized_step_limit": settings.plan_hard_execution_limit,
-                },
-                goto="before_plan_step",
-            )
-        if decision == "continue_with_input":
-            message = str(response.get("message", "")).strip()
-            if not message:
-                raise ValueError("continue_with_input requires a message")
-            return Command(
-                update={
-                    "authorized_step_limit": settings.plan_hard_execution_limit,
-                    "plan_user_context": [*state.plan_user_context, message],
-                },
-                goto="replan_or_finish",
-            )
-        if decision == "stop":
-            return Command(
-                update={"plan_end_reason": "user_stopped"},
-                goto="summarize_plan_result",
-            )
-        raise ValueError("unknown plan budget decision")
-
     def summarize_plan_result(state: ChatState):
         response = llm.invoke([
             SystemMessage(content=SUMMARY_PLAN_PROMPT),
@@ -450,7 +401,6 @@ def build_graph(
                 "remaining_steps": [
                     step.model_dump() for step in state.remaining_steps
                 ],
-                "plan_user_context": state.plan_user_context,
                 "end_reason": state.plan_end_reason,
             }, ensure_ascii=False)),
         ])
@@ -504,7 +454,6 @@ def build_graph(
     workflow.add_node("execute_plan_step", execute_plan_step)
     workflow.add_node("mark_plan_blocked", mark_plan_blocked)
     workflow.add_node("replan_or_finish", replan_or_finish)
-    workflow.add_node("review_plan_budget", review_plan_budget)
     workflow.add_node("summarize_plan_result", summarize_plan_result)
     workflow.add_node("finalize_reply", finalize_reply)
     workflow.add_node("finish_turn", finish_turn)

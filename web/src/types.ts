@@ -35,25 +35,13 @@ export interface UserInputReviewRequest {
   question: string;
 }
 
-export interface PlanBudgetReviewRequest {
-  kind: "plan_budget";
-  completed_steps: number;
-  remaining_steps: string[];
-  hard_limit: number;
-}
-
-export type ReviewRequest =
-  | ToolReviewRequest
-  | UserInputReviewRequest
-  | PlanBudgetReviewRequest;
+export type ReviewRequest = ToolReviewRequest | UserInputReviewRequest;
 
 export interface ReviewDecision {
   decision:
     | "approve"
     | "reject"
     | "respond"
-    | "continue"
-    | "continue_with_input"
     | "stop";
   message?: string;
 }

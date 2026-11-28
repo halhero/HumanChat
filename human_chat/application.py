@@ -29,6 +29,7 @@ from human_chat.session_models import SessionRecord, now_local
 from human_chat.session_repository import SessionRepository
 from human_chat.storage import create_session_repository
 from human_chat.tool_provider import ToolRegistry
+from human_chat.tool_review import ToolReviewRequest, create_tool_review_request
 from human_chat.tool_resources import open_tool_registry
 from human_chat.voice import (
     SpeechRecognitionError,
@@ -288,12 +289,10 @@ class HumanChatApplication:
                 return pending.value
         return None
 
-    def create_pending_review(self, payload):
-        """Translate a Graph interrupt without exposing the tool registry."""
+    def create_tool_review(self, action_requests: list) -> ToolReviewRequest:
+        """Build the public-safe metadata for ordinary tool review requests."""
 
-        from human_chat.conversation.protocol import create_pending_review
-
-        return create_pending_review(payload, self._tool_registry)
+        return create_tool_review_request(action_requests, self._tool_registry)
 
     def discard_pending_turn(self, session_id: str) -> None:
         """Finish a stopped conversation phase without running pending tools.
@@ -314,8 +313,6 @@ class HumanChatApplication:
                     "memory_context": {},
                     "remaining_steps": [],
                     "step_history": [],
-                    "authorized_step_limit": 0,
-                    "plan_user_context": [],
                     "step_used_ask_user": False,
                     "plan_end_reason": None,
                 },

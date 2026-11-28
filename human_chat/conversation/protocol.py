@@ -1,5 +1,6 @@
 """Translate private LangGraph events into a stable browser-facing protocol."""
 
+from collections.abc import Callable
 from typing import Any
 
 from human_chat.conversation.models import (
@@ -7,8 +8,7 @@ from human_chat.conversation.models import (
     PendingReview,
     ReviewDecisionError,
 )
-from human_chat.tool_provider import ToolRegistry
-from human_chat.tool_review import create_tool_review_request
+from human_chat.tool_review import ToolReviewRequest
 
 
 def extract_interrupt_payloads(update: dict) -> list[Any]:
@@ -50,21 +50,11 @@ def progress_event(
 
 def create_pending_review(
     payload: Any,
-    registry: ToolRegistry,
+    *,
+    build_tool_review: Callable[[list], ToolReviewRequest],
 ) -> PendingReview:
     if not isinstance(payload, dict):
         raise ReviewDecisionError("无法识别确认请求。")
-
-    if payload.get("type") == "plan_budget":
-        return PendingReview(
-            kind="plan_budget",
-            public_payload={
-                "kind": "plan_budget",
-                "completed_steps": payload.get("completed_steps", 0),
-                "remaining_steps": payload.get("remaining_steps", []),
-                "hard_limit": payload.get("hard_limit", 0),
-            },
-        )
 
     action_requests = payload.get("action_requests")
     if isinstance(action_requests, list) and action_requests:
@@ -81,7 +71,7 @@ def create_pending_review(
                 },
             )
 
-        request = create_tool_review_request(action_requests, registry)
+        request = build_tool_review(action_requests)
         return PendingReview(
             kind="tool",
             public_payload={
