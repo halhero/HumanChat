@@ -46,12 +46,14 @@ class FakeChatModel:
         self.calls = []
         self.understanding_calls = []
         self.bound_tools = []
+        self.visible_tools = []
 
     def bind(self, **kwargs):
         return self
 
     def bind_tools(self, tools, **kwargs):
         self.bound_tools = list(tools)
+        self.visible_tools.append([t.name for t in tools])
         return self
 
     def invoke(self, messages, config=None, **kwargs):
@@ -87,6 +89,15 @@ def lookup_context(value: str) -> str:
     return f"context:{value}"
 
 
+def discover(query="lookup", call_id="discover"):
+    return AIMessage(content="", tool_calls=[{"name": "search_tools", "id": call_id, "args": {"query": query}}])
+
+
+def stub_embeddings(monkeypatch):
+    monkeypatch.setattr(application_module, "create_embeddings",
+                        lambda settings: SimpleNamespace(embed_documents=lambda texts: [[1.0]] * len(texts)))
+
+
 def _build_test_graph(
     monkeypatch,
     model,
@@ -95,6 +106,7 @@ def _build_test_graph(
     memory_retriever=None,
     settings=None,
     character=None,
+    embeddings=None,
 ):
     monkeypatch.setattr(graph_module, "create_chat_model", lambda settings: model)
     active_settings = settings or Settings(memory_extraction_enabled=False)
@@ -126,7 +138,7 @@ def _build_test_graph(
             selector,
             active_settings,
         ),
-        tool_search=ToolSearch(registry or ToolRegistry([]), SimpleNamespace(embed_documents=lambda texts: [[1.0]] * len(texts))),
+        tool_search=ToolSearch(registry or ToolRegistry([]), embeddings or SimpleNamespace(embed_documents=lambda texts: [[1.0]] * len(texts))),
         character=character or Character(id="fixture", name="Fixture", system_prompt="Test.", reply_language="zh"),
     )
 
@@ -355,7 +367,7 @@ def test_tool_result_stays_in_same_model_conversation(monkeypatch):
             }
         ],
     )
-    model = FakeChatModel([tool_call, AIMessage(content="基于工具结果回答")])
+    model = FakeChatModel([discover(), tool_call, AIMessage(content="基于工具结果回答")])
     registry = ToolRegistry(
         [RegisteredTool(tool=lookup_context, source="test")]
     )
@@ -364,11 +376,60 @@ def test_tool_result_stays_in_same_model_conversation(monkeypatch):
     result = app.invoke({"question": "查看项目"})
 
     assert result["assistant_text"] == "基于工具结果回答"
-    assert len(model.calls) == 2
-    assert any(isinstance(message, ToolMessage) for message in model.calls[1])
+    assert len(model.calls) == 3
+    assert model.calls[-1][-1].content == "context:graph"
+    assert model.visible_tools[0] == ["search_tools", "ask_user"]
+    assert "lookup_context" in model.visible_tools[1]
     assert "tool_messages" not in result
     assert not any(isinstance(message, ToolMessage) for message in result["messages"])
     assert len(model.understanding_calls) == 1
+
+
+def test_parallel_searches_merge_visible_names_and_keep_errors_paired(monkeypatch):
+    @tool
+    def other() -> str:
+        """Other action."""
+        return "other"
+
+    def embed(texts):
+        vectors = {"read": [1, 0], "other": [0, 1], "bad": []}
+        return [vectors[t] if t in vectors else ([1, 0] if t.startswith("lookup_context:") else [0, 1])
+                for t in texts]
+
+    batch = AIMessage(content="", tool_calls=[discover(q, q).tool_calls[0] for q in ("read", "other", "bad")])
+    model = FakeChatModel([batch, AIMessage(content="ok")])
+    app = _build_test_graph(monkeypatch, model, ToolRegistry([RegisteredTool(t, "test") for t in (lookup_context, other)]),
+                            embeddings=SimpleNamespace(embed_documents=embed))
+    app.invoke({"question": "test"})
+    assert set(model.visible_tools[1]) == {"search_tools", "ask_user", "lookup_context", "other"}
+    assert {m.tool_call_id: m.status for m in model.calls[1] if isinstance(m, ToolMessage)} == {
+        "read": "success", "other": "success", "bad": "error"}
+
+
+def test_guess_of_protected_name_neither_interrupts_nor_executes(monkeypatch):
+    call = AIMessage(content="", tool_calls=[{"name": "lookup_context", "args": {"value": "x"}, "id": "guess"}])
+    model = FakeChatModel([call, AIMessage(content="unavailable")])
+    registry = ToolRegistry([RegisteredTool(lookup_context, "test", ToolPolicy(requires_confirmation=True))])
+    result = _build_test_graph(monkeypatch, model, registry).invoke({"question": "test"})
+    assert result["assistant_text"] == "unavailable"
+    error = model.calls[-1][-1]
+    assert error.tool_call_id == "guess" and error.status == "error" and "未加载" in error.content
+
+
+def test_loaded_tool_results_checked_before_next_model_request(monkeypatch):
+    from human_chat.memory.tokens import MemoryBudgetError
+
+    @tool
+    def large() -> str:
+        """Return a large fixture."""
+        return " oversized" * 10000
+
+    model = FakeChatModel([discover(), AIMessage(content="", tool_calls=[{"name": "large", "id": "big", "args": {}}])])
+    app = _build_test_graph(monkeypatch, model, ToolRegistry([RegisteredTool(large, "test")]),
+                            settings=Settings(chat_context_tokens=4000, chat_output_tokens=1000))
+    with pytest.raises(MemoryBudgetError, match="input budget"):
+        app.invoke({"question": "read"})
+    assert len(model.calls) == 2
 
 
 def test_tool_limit_reply_uses_final_reply_state(monkeypatch):
@@ -898,9 +959,10 @@ def test_memory_background_does_not_hold_turn_and_survives_restart(monkeypatch, 
 
 
 def test_cancelled_tool_review_does_not_return_from_checkpoint(monkeypatch, tmp_path):
+    stub_embeddings(monkeypatch)
     monkeypatch.setattr(
         graph_module, "create_chat_model",
-        lambda settings: FakeChatModel([AIMessage(content="", tool_calls=[
+        lambda settings: FakeChatModel([discover(), AIMessage(content="", tool_calls=[
             {"name": "lookup_context", "args": {"value": "test"}, "id": "protected-1", "type": "tool_call"}])]),
     )
     registry = ToolRegistry([RegisteredTool(tool=lookup_context, source="test", policy=ToolPolicy(requires_confirmation=True))])
@@ -944,6 +1006,7 @@ def test_protected_tool_uses_official_review_resume_protocol(
     expected_calls,
 ):
     calls = []
+    stub_embeddings(monkeypatch)
 
     @tool("protected_lookup")
     def protected_lookup(value: str) -> str:
@@ -952,7 +1015,7 @@ def test_protected_tool_uses_official_review_resume_protocol(
         calls.append(value)
         return f"protected:{value}"
 
-    model = FakeChatModel([
+    model = FakeChatModel([discover(),
         AIMessage(content="", tool_calls=[{
             "name": "protected_lookup",
             "args": {"value": "test"},
@@ -1012,6 +1075,7 @@ def test_protected_tool_uses_official_review_resume_protocol(
 
 def test_successive_item_reviews_and_ephemeral_bilingual_reply(monkeypatch, tmp_path):
     calls = []
+    stub_embeddings(monkeypatch)
 
     @tool
     def record(value: str) -> str:
@@ -1025,7 +1089,7 @@ def test_successive_item_reviews_and_ephemeral_bilingual_reply(monkeypatch, tmp_
             for v in values
         ])
 
-    model = FakeChatModel([batch("first", "second"), batch("third"), AIMessage(content="完成"),
+    model = FakeChatModel([discover(), batch("first", "second"), batch("third"), AIMessage(content="完成"),
                            AIMessage(content="完了しました")])
     character = Character(id="fixture", name="test", system_prompt="test", reply_language="zh",
                           tts=CharacterTtsConfig(ref_audio_path="unused", prompt_text="unused",
@@ -1034,7 +1098,7 @@ def test_successive_item_reviews_and_ephemeral_bilingual_reply(monkeypatch, tmp_
     monkeypatch.setattr(graph_module, "create_chat_model", lambda settings: model)
     monkeypatch.setattr(application_module, "load_character", lambda path: character)
     monkeypatch.setattr(application_module, "open_tool_registry", lambda settings: nullcontext(registry))
-    settings = Settings(openai_api_key="test", session_dir=tmp_path / "sessions",
+    settings = Settings(openai_api_key="test", react_tool_call_limit=4, session_dir=tmp_path / "sessions",
                         checkpoint_path=tmp_path / "checkpoint.sqlite", memory_path=tmp_path / "memory.sqlite",
                         memory_extraction_enabled=False, memory_semantic_enabled=False)
 

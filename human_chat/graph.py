@@ -4,7 +4,6 @@ from typing import Literal
 
 from langchain.agents import create_agent
 from langchain.agents.middleware import (
-    HumanInTheLoopMiddleware,
     ToolCallLimitMiddleware,
 )
 from langchain.agents.middleware.tool_call_limit import ToolCallLimitExceededError
@@ -19,6 +18,7 @@ from human_chat.character import Character, load_character
 from human_chat.config import Settings, load_settings
 from human_chat.execution import (
     CREATE_PLAN_PROMPT,
+    DISCOVERY_PROMPT,
     PLAN_STEP_PROMPT,
     REPLAN_PROMPT,
     SUMMARY_PLAN_PROMPT,
@@ -40,6 +40,7 @@ from human_chat.request_understanding import invoke_request_understanding
 from human_chat.schemas import ChatState
 from human_chat.tool_provider import ToolRegistry
 from human_chat.tool_search import ToolSearch
+from human_chat.tool_discovery import ExecutorReview, ToolDiscovery, make_search_tool
 
 
 logger = get_logger(__name__)
@@ -51,7 +52,8 @@ TOOL_CALLING_PROMPT = """
 工具可能需要用户确认；系统会在执行前处理确认流程，不要绕过或虚构工具结果。
 如果工具结果仍不足以回答，可以继续调用工具。
 如果不需要工具，或者已经收集到足够信息，请直接给出简短结论，不要调用工具。
-"""
+若必须由用户补充信息才能继续，单独调用 ask_user。收到回答后继续；收到停止或拒绝后不再追问，直接汇报已取得的结果、缺少的信息和未完成部分。
+""" + DISCOVERY_PROMPT
 
 
 def _project_tool_interrupts(registry: ToolRegistry) -> dict[str, dict]:
@@ -140,14 +142,16 @@ def build_graph(
     active_tool_registry = tool_search.registry
     # Graph 只消费统一注册表中的 LangChain Tool，不区分本地实现和 MCP 来源。
     # 来源、安全策略和同步/异步适配都已在 Provider 层完成。
-    project_tools = active_tool_registry.get_tools()
+    base_tools = [make_search_tool(tool_search), ask_user]
+    policies = {**_project_tool_interrupts(active_tool_registry),
+                "ask_user": {"allowed_decisions": ["respond", "reject"]}}
+    business_names = {t.name for t in active_tool_registry.registrations()} - {t.name for t in base_tools}
     react_agent = create_agent(
         model=llm,
-        tools=project_tools,
+        tools=base_tools,
         middleware=[
-            HumanInTheLoopMiddleware(
-                interrupt_on=_project_tool_interrupts(active_tool_registry),
-            ),
+            ToolDiscovery(active_tool_registry, settings),
+            ExecutorReview(interrupt_on=policies),
             ToolCallLimitMiddleware(
                 run_limit=settings.react_tool_call_limit,
                 exit_behavior="continue",
@@ -157,17 +161,11 @@ def build_graph(
     )
     plan_step_agent = create_agent(
         model=llm,
-        tools=[*project_tools, ask_user],
+        tools=base_tools,
         response_format=StepResultSubmission,
         middleware=[
-            HumanInTheLoopMiddleware(
-                interrupt_on={
-                    **_project_tool_interrupts(active_tool_registry),
-                    "ask_user": {
-                        "allowed_decisions": ["respond", "reject"],
-                    },
-                },
-            ),
+            ToolDiscovery(active_tool_registry, settings),
+            ExecutorReview(interrupt_on=policies),
             ToolCallLimitMiddleware(
                 run_limit=settings.plan_step_tool_call_limit,
                 exit_behavior="error",
@@ -236,9 +234,9 @@ def build_graph(
         current = [
             SourceMessage.model_validate(state.input_source).to_message()
         ]
-        conversation = build_request(state, current, project_tools)
+        conversation = build_request(state, current, base_tools)
         result = react_agent.invoke(
-            {"messages": conversation},
+            {"messages": conversation, "loaded_tool_names": []},
             config=config,
         )
         assistant_text = _message_text(result["messages"][-1])
@@ -308,6 +306,7 @@ def build_graph(
         try:
             result = plan_step_agent.invoke(
                 {
+                    "loaded_tool_names": [name for name in step.suggested_tool_names if name in business_names],
                     "messages": [
                         SystemMessage(content=PLAN_STEP_PROMPT + (
                             f"\n调用 ask_user 时，请用 {active_character.reply_language} 撰写问题。"

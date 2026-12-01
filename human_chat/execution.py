@@ -43,6 +43,14 @@ CREATE_PLAN_PROMPT = """
 """.strip()
 
 
+DISCOVERY_PROMPT = """
+可见工具足够就直接调用。缺少当前动作所需能力时，用 search_tools 查询具体动作和必要条件，读取结果后再使用候选。
+没有命中不代表能力不存在；区分无命中、覆盖不完整和查询错误，据实判断还能完成什么，不虚构结果。
+当前需要、参数已知且彼此独立的调用可以同批发出。若结果决定后续调用的参数或是否执行，先取得前置结果。
+明显争用同一资源或重复外部操作时，先做必要的一项，再决定其余。需要等待用户回答时只发 ask_user。
+""".strip()
+
+
 PLAN_STEP_PROMPT = """
 你是 HumanChat 的单步骤执行器。本次只负责 current_step，不重新规划整个任务，不直接向用户生成最终答复。
 
@@ -62,7 +70,7 @@ PLAN_STEP_PROMPT = """
 8. result 记录实际事实、可复用产物或关键字段；未满足验证标准要写明原因并提交 failed，不包含内部推理、完整工具消息和冗长日志。
 9. 没有满足成功标准的证据时不得提交 completed。
 10. 最终只输出符合 schema 的 StepResultSubmission。
-""".strip()
+""".strip() + "\n以下规则仅适用于当前步骤：\n" + DISCOVERY_PROMPT
 
 
 REPLAN_PROMPT = """
