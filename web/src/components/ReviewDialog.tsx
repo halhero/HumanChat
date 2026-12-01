@@ -5,18 +5,23 @@ import {
   ShieldAlert,
   X,
 } from "lucide-react";
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 
-import type { ReviewDecision, ReviewRequest } from "../types";
+import { useAssistantListening } from "../hooks/useAssistantListening";
+import type { ReviewDecision, ReviewItem, ReviewRequest, ToolItemDecision, ToolReviewRequest } from "../types";
 
 interface ReviewDialogProps {
   review: ReviewRequest;
+  assistantMode: boolean;
+  turnId: string | null;
+  listeningAllowed: boolean;
   submitting: boolean;
   onDecision: (decision: ReviewDecision) => void;
 }
 
 export function ReviewDialog({
   review,
+  assistantMode, turnId, listeningAllowed,
   submitting,
   onDecision,
 }: ReviewDialogProps) {
@@ -26,6 +31,9 @@ export function ReviewDialog({
   useEffect(() => setMessage(""), [review]);
 
   if (review.kind === "tool") {
+    if (assistantMode && turnId) return <ItemSequence key={turnId + review.items[0].id}
+      review={review} turnId={turnId} submitting={submitting} listeningAllowed={listeningAllowed}
+      onDecision={onDecision}/>;
     return (
       <DialogFrame
         icon={<ShieldAlert size={20} aria-hidden="true" />}
@@ -110,6 +118,49 @@ export function ReviewDialog({
       </DialogFrame>
     );
   }
+}
+
+function ItemSequence({ review, turnId, submitting, listeningAllowed, onDecision }: {
+  review: ToolReviewRequest; turnId: string; submitting: boolean; listeningAllowed: boolean;
+  onDecision: (decision: ReviewDecision) => void;
+}) {
+  const [choices, setChoices] = useState<ToolItemDecision[]>([]);
+  const item = review.items[choices.length];
+  return <DialogFrame icon={<ShieldAlert size={20}/>} title={review.title}
+    description={`第 ${choices.length + 1} / ${review.items.length} 项`}>
+    <CurrentTool key={item.id} item={item} turnId={turnId} submitting={submitting}
+      listen={listeningAllowed && !submitting} choose={decision => {
+        const next = [...choices, { id: item.id, decision }];
+        if (next.length === review.items.length) onDecision({ items: next });
+        else setChoices(next);
+      }}/>
+  </DialogFrame>;
+}
+
+function CurrentTool({ item, turnId, submitting, listen, choose }: {
+  item: ReviewItem; turnId: string; submitting: boolean; listen: boolean;
+  choose: (choice: "approve" | "reject") => void;
+}) {
+  const decided = useRef(false);
+  const [feedback, setFeedback] = useState("");
+  // A failed HTTP submission leaves this same item visible for a manual decision.
+  useEffect(() => { if (!submitting) decided.current = false; }, [submitting]);
+  const decide = (decision: "approve" | "reject") => {
+    if (decided.current || submitting) return;
+    decided.current = true;
+    choose(decision);
+  };
+  useAssistantListening(listen, setFeedback, s => decide(s === "approve" ? "approve" : "reject"),
+    setFeedback, item.id, { turnId, itemId: item.id });
+  return <>
+    <div className="review-item"><strong>{item.title}</strong>
+      <p>{item.description}</p>{item.details && <pre>{JSON.stringify(item.details, null, 2)}</pre>}</div>
+    {feedback && <p role="status">{feedback}</p>}
+    <div className="review-dialog__actions">
+      <button className="secondary-button" disabled={submitting} onClick={() => decide("reject")}><X size={17}/>拒绝</button>
+      <button className="primary-button" disabled={submitting} onClick={() => decide("approve")}><Check size={17}/>同意</button>
+    </div>
+  </>;
 }
 
 interface DialogFrameProps {

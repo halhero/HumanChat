@@ -6,6 +6,7 @@ from human_chat.api.dependencies import ConversationServiceDependency
 from human_chat.api.errors import ApiError
 from human_chat.api.models import (
     CancelTurnResponse,
+    ItemizedReviewRequest,
     ReviewDecisionRequest,
     StartTurnRequest,
     TurnStatusResponse,
@@ -79,7 +80,7 @@ async def get_turn(
 @router.post("/turns/{turn_id}/decision")
 async def decide_turn(
     turn_id: str,
-    payload: ReviewDecisionRequest,
+    payload: ReviewDecisionRequest | ItemizedReviewRequest,
     request: Request,
     conversations: ConversationServiceDependency,
 ):

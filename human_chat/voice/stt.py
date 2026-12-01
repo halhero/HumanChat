@@ -1,6 +1,7 @@
 """Backend-neutral speech-to-text service contracts and provider adapter."""
 
 import base64
+import os
 from typing import Protocol
 
 import httpx
@@ -9,8 +10,20 @@ from openai import OpenAI
 from human_chat.voice.http import should_trust_environment_proxy
 
 
+def stt_endpoint(provider: str, base_url: str) -> str:
+    if base_url.strip():
+        return base_url
+    if provider == "dashscope":
+        return "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    return os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1"
+
+
 class SpeechRecognitionError(RuntimeError):
     """Raised when an audio payload cannot be transcribed."""
+
+
+class EmptyTranscript(SpeechRecognitionError):
+    """The provider accepted the recording but returned no words."""
 
 
 class SpeechToTextService(Protocol):
@@ -78,9 +91,12 @@ class OpenAICompatibleSttService(_OpenAISttClient):
         except Exception as exc:
             raise SpeechRecognitionError("语音识别服务调用失败。") from exc
 
-        text = str(getattr(transcript, "text", "")).strip()
+        text = getattr(transcript, "text", None)
+        if not isinstance(text, str):
+            raise SpeechRecognitionError("语音识别响应格式不正确。")
+        text = text.strip()
         if not text:
-            raise SpeechRecognitionError("语音识别服务没有返回文本。")
+            raise EmptyTranscript("语音识别服务没有返回文本。")
         return text
 
 
@@ -127,6 +143,8 @@ class DashScopeSttService(_OpenAISttClient):
         except Exception as exc:
             raise SpeechRecognitionError("百炼语音识别服务调用失败。") from exc
         text = completion.choices[0].message.content if completion.choices else None
-        if not isinstance(text, str) or not text.strip():
-            raise SpeechRecognitionError("语音识别服务没有返回文本。")
+        if not isinstance(text, str):
+            raise SpeechRecognitionError("语音识别响应格式不正确。")
+        if not text.strip():
+            raise EmptyTranscript("语音识别服务没有返回文本。")
         return text.strip()

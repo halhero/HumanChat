@@ -53,6 +53,7 @@ def open_tool_registry(settings: Settings) -> Iterator[ToolRegistry]:
             settings.mcp_config_path.parent,
             bridge,
             fail_fast=settings.mcp_fail_fast,
+            environment=settings.mcp_environment(),
         )
         providers.append(mcp_provider)
         registry = create_tool_registry(providers)

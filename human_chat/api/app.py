@@ -1,7 +1,9 @@
 """FastAPI application factory and process lifespan management."""
 
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from asyncio import Lock
+from contextlib import ExitStack, asynccontextmanager
+from pathlib import Path
 from uuid import uuid4
 
 from fastapi import FastAPI, Request
@@ -15,25 +17,41 @@ from human_chat.api.routes.health import router as health_router
 from human_chat.api.routes.sessions import router as sessions_router
 from human_chat.api.routes.turns import router as turns_router
 from human_chat.api.routes.voice import router as voice_router
-from human_chat.config import Settings, load_settings
+from human_chat.api.routes.assistant_voice import router as assistant_voice_router
+from human_chat.api.routes.settings import SettingsForm, router as settings_router
+from human_chat.config import PROJECT_ROOT, Settings
 from human_chat.conversation import ConversationService
 from human_chat.logging_config import setup_logging
 
 
-def create_api(settings: Settings | None = None) -> FastAPI:
-    active_settings = settings or load_settings()
+def create_api(settings: Settings | None = None, *, env_path: Path | None = None) -> FastAPI:
+    form = SettingsForm(env_path or PROJECT_ROOT / ".env", settings)
+    active_settings = form.boot_settings
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         setup_logging()
-        with open_human_chat_application(active_settings) as human_chat:
-            application.state.human_chat_application = human_chat
-            conversations = ConversationService(human_chat)
-            application.state.conversation_service = conversations
+        state = application.state
+        state.settings_lock = Lock()
+        state.human_chat_application = state.conversation_service = None
+        state.active_preferences = None
+        with ExitStack() as resources:
+            def start(settings):
+                with ExitStack() as opening:
+                    human_chat = opening.enter_context(open_human_chat_application(settings))
+                    conversations = ConversationService(human_chat)
+                    resources.enter_context(opening.pop_all())
+                state.settings = settings
+                state.human_chat_application = human_chat
+                state.conversation_service = conversations
+
+            state.start = start
             try:
                 yield
             finally:
-                await conversations.shutdown()
+                if state.conversation_service is not None:
+                    await state.conversation_service.shutdown()
+                state.human_chat_application = state.conversation_service = None
 
     application = FastAPI(
         title="HumanChat API",
@@ -41,6 +59,7 @@ def create_api(settings: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     application.state.settings = active_settings
+    application.state.settings_form = form
     application.add_middleware(
         CORSMiddleware,
         allow_origins=active_settings.api_cors_origins,
@@ -60,6 +79,8 @@ def create_api(settings: Settings | None = None) -> FastAPI:
 
     install_exception_handlers(application)
     application.include_router(health_router, prefix="/api/v1")
+    application.include_router(settings_router, prefix="/api/v1")
+    application.include_router(assistant_voice_router, prefix="/api/v1")
     application.include_router(sessions_router, prefix="/api/v1")
     application.include_router(turns_router, prefix="/api/v1")
     application.include_router(voice_router, prefix="/api/v1")

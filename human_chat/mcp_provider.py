@@ -173,6 +173,7 @@ class McpToolProvider:
         bridge: McpAsyncBridge,
         *,
         fail_fast: bool,
+        environment=None,
     ):
         """保存 Provider 构建工具注册表所需的依赖。
 
@@ -191,6 +192,7 @@ class McpToolProvider:
         self._config_directory = config_directory
         self._bridge = bridge
         self._fail_fast = fail_fast
+        self._environment = environment
         self.loaded_server_count = 0
         self.loaded_tool_count = 0
 
@@ -311,6 +313,7 @@ class McpToolProvider:
                 server_name,
                 server,
                 self._config_directory,
+                environment=self._environment,
             )
             async with semaphore:
                 return await asyncio.wait_for(

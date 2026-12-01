@@ -2,11 +2,11 @@
 
 import uvicorn
 
-from human_chat.config import load_settings
+from human_chat.api.app import app
 
 
 def main() -> None:
-    settings = load_settings()
+    settings = app.state.settings
     uvicorn.run(
         "human_chat.api:app",
         host=settings.api_host,

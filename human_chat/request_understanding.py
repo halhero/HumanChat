@@ -190,7 +190,13 @@ def invoke_request_understanding(
     retriever,
     question: str,
     recent_context: list[dict[str, str]],
+    *,
+    reply_language: str | None = None,
 ) -> RequestUnderstanding:
+    clarification_language = (
+        f"\n如需澄清，请用 {reply_language} 撰写面向用户的 clarification_question。"
+        if reply_language else ""
+    )
     payload = {
         "recent_context": recent_context,
         "current_user_input": question,
@@ -198,7 +204,7 @@ def invoke_request_understanding(
     decision = _invoke_structured(
         llm,
         TriageDecision,
-        INITIAL_TRIAGE_PROMPT,
+        INITIAL_TRIAGE_PROMPT + clarification_language,
         payload,
     ).root
 
@@ -220,7 +226,7 @@ def invoke_request_understanding(
     final_decision = _invoke_structured(
         llm,
         MemoryTriageDecision,
-        MEMORY_TRIAGE_PROMPT,
+        MEMORY_TRIAGE_PROMPT + clarification_language,
         {
             **payload,
             "memory_candidates": [

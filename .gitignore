@@ -14,6 +14,7 @@ data/memory/*.json
 data/memory/*.sqlite*
 data/memory/*.tmp
 data/pytest-tmp*/
+data/reference_audio/
 !data/memory/*.example.json
 config/mcp_servers.json
 .validation-*/

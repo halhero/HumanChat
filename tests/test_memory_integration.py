@@ -33,13 +33,22 @@ def test_http_tool_review_restart_preserves_tool_only_contract(monkeypatch, tmp_
         "id": "protected-call", "type": "tool_call"}]), AIMessage(content="已完成")])
     monkeypatch.setattr(graph_module, "create_chat_model", lambda settings: model)
     settings = isolated_settings(tmp_path)
-    with TestClient(create_api(settings)) as client:
+    with TestClient(create_api(settings, env_path=tmp_path / ".env"), base_url="http://localhost", client=("127.0.0.1", 5000)) as client:
+        assert client.post("/api/v1/settings/start").is_success
         assert client.get("/api/v1/health").status_code == 200
+        remote = TestClient(client.app, client=("192.0.2.42", 5010))
+        try:
+            assert remote.get("/api/v1/settings").status_code == 403
+            assert remote.get("/api/v1/health").is_success
+            assert remote.get("/api/v1/sessions").is_success
+        finally:
+            remote.close()
         session_id = client.post("/api/v1/sessions").json()["id"]
         response = client.post(f"/api/v1/sessions/{session_id}/turns", json={"message": "执行验证操作"})
         assert "review.required" in response.text and "turn.completed" not in response.text
         assert calls == []
-    with TestClient(create_api(settings)) as client:
+    with TestClient(create_api(settings, env_path=tmp_path / ".env"), base_url="http://localhost", client=("127.0.0.1", 5000)) as client:
+        assert client.post("/api/v1/settings/start").is_success
         pending = client.get(f"/api/v1/sessions/{session_id}/turn").json()
         assert pending["status"] == "awaiting_review" and pending["review"]["kind"] == "tool"
         turn_id = pending["id"]
@@ -59,7 +68,8 @@ def test_http_tool_review_restart_preserves_tool_only_contract(monkeypatch, tmp_
 def test_manual_memory_routes_are_not_exposed(monkeypatch, tmp_path):
     settings = isolated_settings(tmp_path)
     monkeypatch.setattr(graph_module, "create_chat_model", lambda settings: FakeChatModel([]))
-    with TestClient(create_api(settings)) as client:
+    with TestClient(create_api(settings, env_path=tmp_path / ".env"), base_url="http://localhost", client=("127.0.0.1", 5000)) as client:
+        assert client.post("/api/v1/settings/start").is_success
         assert not any("/memories" in path for path in client.get("/openapi.json").json()["paths"])
         assert client.get("/api/v1/memories").status_code == 404
         # A mounted frontend catch-all yields 405 for non-GET methods; API-only mode yields 404.

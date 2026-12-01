@@ -14,6 +14,7 @@ from human_chat.voice.stt import (
     DashScopeSttService,
     OpenAICompatibleSttService,
     SpeechToTextService,
+    stt_endpoint,
 )
 from human_chat.voice.tts import GptSoVitsTtsService, TextToSpeechService
 
@@ -36,7 +37,7 @@ def open_voice_resource(
 ) -> Iterator[VoiceResource]:
     """Open voice clients and manage only the TTS process started here."""
 
-    stt = _create_stt_service(settings)
+    stt = create_stt_service(settings)
     tts = _create_tts_service(settings, character)
     owned_process: subprocess.Popen | None = None
 
@@ -58,8 +59,8 @@ def open_voice_resource(
             stt.close()
 
 
-def _create_stt_service(settings: Settings) -> SpeechToTextService | None:
-    if not settings.openai_api_key.strip() or not settings.stt_model.strip():
+def create_stt_service(settings: Settings) -> SpeechToTextService | None:
+    if not settings.stt_api_key.strip() or not settings.stt_model.strip():
         logger.warning("STT is unavailable because its API key or model is empty")
         return None
     provider_class = (
@@ -67,13 +68,10 @@ def _create_stt_service(settings: Settings) -> SpeechToTextService | None:
         if settings.stt_provider == "dashscope"
         else OpenAICompatibleSttService
     )
-    base_url = settings.stt_base_url
-    if settings.stt_provider == "dashscope" and not base_url.strip():
-        base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     return provider_class(
-        api_key=settings.openai_api_key,
+        api_key=settings.stt_api_key,
         model=settings.stt_model,
-        base_url=base_url,
+        base_url=stt_endpoint(settings.stt_provider, settings.stt_base_url),
         timeout_seconds=settings.stt_timeout_seconds,
     )
 
@@ -82,7 +80,7 @@ def _create_tts_service(
     settings: Settings,
     character: Character,
 ) -> TextToSpeechService | None:
-    if character.tts is None or not settings.tts_service_url.strip():
+    if character.tts is None or not character.tts.configured or not settings.tts_service_url.strip():
         return None
     return GptSoVitsTtsService(
         settings.tts_service_url,

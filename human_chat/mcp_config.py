@@ -230,6 +230,8 @@ def resolve_mcp_connection(
     server_name: str,
     server: McpServerConfig,
     config_directory: Path,
+    *,
+    environment=None,
 ) -> dict[str, Any]:
     """把声明式 Server 配置解析成 Adapter 可直接使用的连接字典。
 
@@ -238,7 +240,7 @@ def resolve_mcp_connection(
     以当前 shell 的工作目录为基准，从而保证不同启动方式具有相同行为。
     """
 
-    connection = _expand_environment(server.connection, server_name)
+    connection = _expand_environment(server.connection, server_name, os.environ if environment is None else environment)
     transport = str(connection["transport"]).strip().lower()
     connection["transport"] = transport
     if transport == "stdio" and connection.get("cwd"):
@@ -249,28 +251,28 @@ def resolve_mcp_connection(
     return connection
 
 
-def _expand_environment(value: Any, server_name: str) -> Any:
+def _expand_environment(value: Any, server_name: str, environment) -> Any:
     """递归展开连接结构中的环境变量，同时保持非字符串值的原始类型。"""
 
     if isinstance(value, str):
         return ENV_REFERENCE_PATTERN.sub(
-            lambda match: _environment_value(match.group(1), server_name),
+            lambda match: _environment_value(match.group(1), server_name, environment),
             value,
         )
     if isinstance(value, list):
-        return [_expand_environment(item, server_name) for item in value]
+        return [_expand_environment(item, server_name, environment) for item in value]
     if isinstance(value, dict):
         return {
-            key: _expand_environment(item, server_name)
+            key: _expand_environment(item, server_name, environment)
             for key, item in value.items()
         }
     return value
 
 
-def _environment_value(name: str, server_name: str) -> str:
+def _environment_value(name: str, server_name: str, environment) -> str:
     """读取一个必需环境变量，并提供包含 Server 上下文的可定位错误。"""
 
-    value = os.getenv(name)
+    value = environment.get(name)
     if value is None:
         raise McpConfigError(
             f"MCP Server '{server_name}' 引用了未定义的环境变量：{name}"

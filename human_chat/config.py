@@ -2,11 +2,16 @@ import os
 from pathlib import Path
 from typing import Literal
 
-from dotenv import load_dotenv
-from pydantic import BaseModel, Field, model_validator
+from dotenv.main import DotEnv
+from pydantic import BaseModel, Field, PrivateAttr, model_validator
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 _UNSET = object()
+
+
+def file_environment(path: Path):
+    # Match load_dotenv(override=False) interpolation without changing os.environ.
+    return DotEnv(path, encoding="utf-8", override=False).dict()
 
 
 def _parse_bool(value: str) -> bool:
@@ -30,6 +35,12 @@ def _parse_optional_path(value: str) -> Path | None:
 
 
 class Settings(BaseModel):
+    _dotenv_path: Path | None = PrivateAttr(default=None)
+
+    def mcp_environment(self):
+        file_values = file_environment(self._dotenv_path) if self._dotenv_path else {}
+        return {**file_values, **os.environ}
+
     openai_api_key: str = Field(default="", description="API key for the chat model provider.")
     llm_model: str = "qwen3.5-flash"
     llm_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
@@ -41,6 +52,7 @@ class Settings(BaseModel):
     plan_hard_execution_limit: int = Field(default=12, ge=1, le=50)
     plan_step_tool_call_limit: int = Field(default=4, ge=1, le=20)
     stt_provider: Literal["dashscope", "openai"] = "dashscope"
+    stt_api_key: str = ""
     stt_model: str = "qwen3-asr-flash"
     stt_base_url: str = ""
     stt_timeout_seconds: float = Field(default=60, ge=1, le=600)
@@ -118,6 +130,7 @@ _ENV_OVERRIDES = (
     ("plan_hard_execution_limit", "HUMANCHAT_PLAN_HARD_EXECUTION_LIMIT", int),
     ("plan_step_tool_call_limit", "HUMANCHAT_PLAN_STEP_TOOL_CALL_LIMIT", int),
     ("stt_provider", "HUMANCHAT_STT_PROVIDER", str),
+    ("stt_api_key", "HUMANCHAT_STT_API_KEY", str),
     ("stt_model", "HUMANCHAT_STT_MODEL", str),
     ("stt_base_url", "HUMANCHAT_STT_BASE_URL", str),
     ("stt_timeout_seconds", "HUMANCHAT_STT_TIMEOUT_SECONDS", float),
@@ -182,14 +195,26 @@ _ENV_OVERRIDES = (
 )
 
 
-def load_settings() -> Settings:
-    load_dotenv()
+def configured_fields(env_path: Path, *, process_environment=True):
+    file_values = file_environment(env_path)
     values = {}
+    environment_fields = set()
     for field_name, env_name, parser in _ENV_OVERRIDES:
-        raw_value = os.getenv(env_name)
+        raw_value = file_values.get(env_name)
+        if process_environment and env_name in os.environ:
+            environment_fields.add(field_name)
+            raw_value = os.environ[env_name]
         if raw_value is None:
             continue
         parsed_value = parser(raw_value)
         if parsed_value is not _UNSET:
             values[field_name] = parsed_value
-    return Settings(**values)
+    return values, environment_fields
+
+
+def load_settings() -> Settings:
+    path = PROJECT_ROOT / ".env"
+    values, _ = configured_fields(path)
+    settings = Settings(**values)
+    settings._dotenv_path = path
+    return settings

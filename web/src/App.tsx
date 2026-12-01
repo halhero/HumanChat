@@ -1,4 +1,4 @@
-import { AlertCircle, X } from "lucide-react";
+import { AlertCircle, Menu, MessageSquare, Settings2, UserRound, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import {
@@ -10,9 +10,15 @@ import {
   getTurn,
   listSessions,
   resumeTurn,
+  requestJson,
   startTurn,
 } from "./api";
 import { ChatView } from "./components/ChatView";
+import { AssistantView } from "./components/AssistantView";
+import { Settings } from "./components/Settings";
+import { getSettings, type SettingsSnapshot } from "./settingsClient";
+import { useAssistantListening } from "./hooks/useAssistantListening";
+import "./assistant.css";
 import { ReviewDialog } from "./components/ReviewDialog";
 import { Sidebar } from "./components/Sidebar";
 import { useVoice } from "./hooks/useVoice";
@@ -27,6 +33,31 @@ import type {
 } from "./types";
 
 export default function App() {
+  const [snapshot, setSnapshot] = useState<SettingsSnapshot | "remote" | null>(null);
+  const [failure, setFailure] = useState("");
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    const c = new AbortController();
+    setFailure("");
+    getSettings(c.signal).then(s => { if (!c.signal.aborted) setSnapshot(s); })
+      .catch(e => { if (!c.signal.aborted) setFailure(errorMessage(e)); });
+    return () => c.abort();
+  }, [attempt]);
+  if (!snapshot) return <main className="center-state" role="status">{failure || "正在读取配置"}
+    {failure && <button className="secondary-button" onClick={() => setAttempt(a => a + 1)}>重新读取</button>}</main>;
+  if (snapshot !== "remote" && !snapshot.running) return <Settings snapshot={snapshot} onSaved={setSnapshot}/>;
+  return <Workspace snapshot={snapshot === "remote" ? null : snapshot} onSaved={setSnapshot}/>;
+}
+
+function Workspace({ snapshot, onSaved }: {snapshot: SettingsSnapshot | null; onSaved: (s: SettingsSnapshot) => void}) {
+  const [mode, setMode] = useState<"assistant" | "chat">(snapshot ? "assistant" : "chat");
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [speakerReady, setSpeakerReady] = useState(false);
+  const [readySession, setReadySession] = useState<string | null>(null);
+  const [partial, setPartial] = useState("");
+  const speechScripts = useRef(new Map<string,string>());
+  const playbackText = (id: string, content: string) => speechScripts.current.get(id) ??
+    (snapshot?.active?.text_lang && snapshot.active.text_lang === snapshot.active.reply_language ? content : "");
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -40,7 +71,9 @@ export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const streamControllerRef = useRef<AbortController | null>(null);
+  const optimisticSequence = useRef(0);
   const voice = useVoice({
+    initialAutoSpeak: snapshot?.active?.auto_speak === true,
     onTranscription: (text) =>
       setDraft((current) =>
         current.trim() ? `${current.trim()} ${text}` : text,
@@ -53,6 +86,16 @@ export default function App() {
     [activeSessionId, sessions],
   );
   const locked = busy || review !== null || voice.recording || voice.transcribing;
+
+  useEffect(() => {
+    setSpeakerReady(false);
+    if (mode !== "assistant" || settingsOpen) return;
+    const c = new AbortController();
+    requestJson<{ready: boolean; enrolled: boolean}>("/voice/speaker/status", { signal: c.signal })
+      .then(s => { if (!c.signal.aborted) setSpeakerReady(s.ready && s.enrolled); })
+      .catch(e => { if (!c.signal.aborted) setError(errorMessage(e)); });
+    return () => c.abort();
+  }, [mode, settingsOpen]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -75,6 +118,8 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    setReadySession(null);
+    speechScripts.current.clear();
     if (!activeSessionId) {
       setMessages([]);
       setReview(null);
@@ -126,7 +171,7 @@ export default function App() {
       }
     };
 
-    load()
+    load().then(() => { if (!controller.signal.aborted) setReadySession(activeSessionId); })
       .catch((reason: unknown) => {
         if (!isAbortError(reason)) {
           setError(errorMessage(reason));
@@ -215,7 +260,9 @@ export default function App() {
             : [...current, data.message],
         );
         if (data.message.role === "assistant") {
-          voice.speakAutomatically(data.message.id, data.message.content);
+          if (data.speech_text?.trim()) speechScripts.current.set(data.message.id, data.speech_text);
+          const script = playbackText(data.message.id, data.message.content);
+          if (script) voice.speakAutomatically(data.message.id, script);
         }
         break;
       }
@@ -280,14 +327,14 @@ export default function App() {
     }
   };
 
-  const handleSubmit = async () => {
-    const message = draft.trim();
+  const handleSubmit = async (text = draft) => {
+    const message = text.trim();
     const sessionId = activeSessionId;
-    if (!message || !sessionId || locked || loadingHistory) {
+    if (!message || !sessionId || locked || loadingHistory || streamControllerRef.current) {
       return;
     }
 
-    const optimisticId = `local-${crypto.randomUUID()}`;
+    const optimisticId = `local-${++optimisticSequence.current}`;
     setMessages((current) => [
       ...current,
       { id: optimisticId, role: "user", content: message },
@@ -345,6 +392,23 @@ export default function App() {
     );
   };
 
+  const listeningAllowed = mode === "assistant" && !settingsOpen && speakerReady &&
+    !!activeSessionId && readySession === activeSessionId && !loadingSessions && !loadingHistory &&
+    !busy && !voice.recording && !voice.transcribing && !voice.speakingId && !voice.speechLoadingId;
+  useAssistantListening(listeningAllowed && !review, setPartial, text => {
+    setPartial(""); void handleSubmit(text);
+  }, setError, activeSessionId ?? "");
+  useEffect(() => { if (!listeningAllowed || review) setPartial(""); }, [listeningAllowed, review]);
+  const lastReply = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i--)
+      if (messages[i].role === "assistant") return messages[i];
+  }, [messages]);
+  const replay = (id: string, text: string) => {
+    const script = playbackText(id, text);
+    if (script) voice.toggleSpeech(id, script);
+    else setError("这条回复没有可用的朗读稿，请查看文字回复。");
+  };
+  if (settingsOpen && snapshot) return <Settings snapshot={snapshot} onSaved={onSaved} onClose={() => setSettingsOpen(false)}/>;
   return (
     <div className="app-layout">
       <Sidebar
@@ -356,7 +420,25 @@ export default function App() {
         onCreate={() => void handleCreateSession()}
         onSelect={handleSelectSession}
       />
-      <ChatView
+      <div className={snapshot ? "workspace-view" : "remote-chat"}>
+      {snapshot && <nav className="workspace-nav" aria-label="工作区">
+        <button className="icon-button chat-header__menu" title="会话列表" aria-label="会话列表" onClick={() => setSidebarOpen(true)}><Menu size={19}/></button>
+        <div className="mode-selector">{(["assistant","chat"] as const).map(m =>
+          <button key={m} aria-pressed={m === mode} disabled={voice.recording || voice.transcribing || !!review} onClick={() => setMode(m)}>
+            {m === "assistant" ? <UserRound size={16}/> : <MessageSquare size={16}/>}
+            {m === "assistant" ? "助手" : "聊天"}</button>)}</div>
+        <button className="icon-button settings-open" title="设置" aria-label="设置" disabled={locked} onClick={() => { voice.stopPlayback(); setSettingsOpen(true); }}><Settings2 size={19}/></button>
+      </nav>}
+      {mode === "assistant" ? <AssistantView
+        avatar={snapshot?.active?.avatar ?? ""} hasSession={!!activeSession}
+        reply={lastReply?.content}
+        playing={!!lastReply && (voice.speakingId === lastReply.id || voice.speechLoadingId === lastReply.id)}
+        onReplay={voice.capabilities?.tts_enabled && lastReply ? () => replay(lastReply.id,lastReply.content) : undefined}
+        loading={loadingSessions || loadingHistory} busy={busy}
+        draft={draft} partial={partial} onDraft={text => {setPartial(""); setDraft(text);}}
+        onSend={() => { if (!partial) void handleSubmit(); }}
+        onCancel={() => void handleCancel()} onCreate={() => void handleCreateSession()}
+      /> : <ChatView
         sessionTitle={activeSession?.title || "HumanChat"}
         hasSession={activeSession !== null}
         messages={messages}
@@ -379,8 +461,9 @@ export default function App() {
         onToggleRecording={voice.toggleRecording}
         onAudioFile={voice.transcribeFile}
         onToggleAutoSpeak={voice.toggleAutoSpeak}
-        onToggleSpeech={voice.toggleSpeech}
-      />
+        onToggleSpeech={replay}
+      />}
+      </div>
 
       {error && (
         <div className="error-toast" role="alert">
@@ -400,6 +483,9 @@ export default function App() {
 
       {review && (
         <ReviewDialog
+          assistantMode={mode === "assistant"}
+          turnId={currentTurnId}
+          listeningAllowed={listeningAllowed}
           review={review}
           submitting={busy}
           onDecision={(decision) => void submitReview(decision)}

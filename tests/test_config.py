@@ -3,7 +3,7 @@ import pytest
 
 
 def _isolate_environment(monkeypatch) -> None:
-    monkeypatch.setattr(config, "load_dotenv", lambda: None)
+    monkeypatch.setattr(config, "file_environment", lambda path: {})
     for _, env_name, _ in config._ENV_OVERRIDES:
         monkeypatch.delenv(env_name, raising=False)
 
@@ -13,7 +13,7 @@ def test_load_settings_uses_model_defaults(monkeypatch):
 
     loaded = config.load_settings()
 
-    assert loaded == config.Settings()
+    assert loaded.model_dump() == config.Settings().model_dump()
 
 
 def test_load_settings_applies_typed_environment_overrides(monkeypatch):

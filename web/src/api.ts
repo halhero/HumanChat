@@ -7,7 +7,7 @@ import type {
   VoiceCapabilities,
 } from "./types";
 
-const API_BASE = (import.meta.env.VITE_API_BASE_URL ?? "/api/v1").replace(
+export const API_BASE = (import.meta.env.VITE_API_BASE_URL ?? "/api/v1").replace(
   /\/$/,
   "",
 );
@@ -138,7 +138,7 @@ export function resumeTurn(
   );
 }
 
-async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+export async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> {
   const response = await fetch(`${API_BASE}${path}`, {
     ...init,
     headers: {
@@ -266,7 +266,7 @@ function findEventBoundary(
   return { index: lfIndex, length: 2 };
 }
 
-async function responseError(response: Response): Promise<ApiError> {
+export async function responseError(response: Response): Promise<ApiError> {
   let message = `请求失败（${response.status}）`;
   try {
     const payload = (await response.json()) as ApiErrorEnvelope;

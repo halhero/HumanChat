@@ -83,6 +83,17 @@ class ReviewDecisionRequest(BaseModel):
         return self
 
 
+class ReviewItemDecision(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str = Field(min_length=1)
+    decision: Literal["approve", "reject"]
+
+
+class ItemizedReviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    items: list[ReviewItemDecision] = Field(min_length=1)
+
+
 class TurnStatusResponse(BaseModel):
     id: str
     session_id: str

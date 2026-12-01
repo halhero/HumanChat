@@ -114,8 +114,10 @@ HUMANCHAT_API_PORT="8000"
 HUMANCHAT_API_CORS_ORIGINS="http://127.0.0.1:5173,http://localhost:5173"
 ```
 
-FastAPI lifespan opens the checkpointer, memory resource, MCP bridge, tool registry, and
-compiled graph once per process, then closes them in reverse order on shutdown.
+Open the local Web UI and confirm the prefilled settings to start HumanChat. Until
+confirmation only setup and provider probes are available. Confirmation opens the
+checkpointer, memory, MCP bridge, tools, and graph once for this process. Refreshing
+does not reopen them. Later settings changes take effect after restarting the service.
 
 ## Run Frontend
 
@@ -205,10 +207,12 @@ HUMANCHAT_CHARACTER_PATH="characters/nanami.yaml"
 
 ## Voice
 
-Speech recognition defaults to Bailian Qwen ASR and reuses `OPENAI_API_KEY`:
+File transcription defaults to Bailian Qwen ASR. Its key is independent of the chat
+key; an empty STT key leaves typing available and does not enable transcription:
 
 ```env
 HUMANCHAT_STT_PROVIDER="dashscope"
+HUMANCHAT_STT_API_KEY=""
 HUMANCHAT_STT_MODEL="qwen3-asr-flash"
 HUMANCHAT_STT_BASE_URL=""
 HUMANCHAT_STT_TIMEOUT_SECONDS="60"
@@ -238,6 +242,10 @@ start and own a local GPT-SoVITS service, then also configure `GPT_SOVITS_DIR`,
 
 Loopback speech endpoints such as `localhost` and `127.0.0.1` bypass system HTTP proxies;
 remote provider URLs continue to honor the standard proxy environment.
+
+Assistant hands-free input is separate from file transcription. See the
+[local speaker setup and measurement notes](docs/assistant-voice.md) for the
+optional model and the current voice-acceptance limits.
 
 The Web client can record the browser microphone, upload an existing audio file, place the
 transcription in the composer for review, and play synthesized audio for assistant messages.

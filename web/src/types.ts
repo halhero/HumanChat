@@ -37,14 +37,15 @@ export interface UserInputReviewRequest {
 
 export type ReviewRequest = ToolReviewRequest | UserInputReviewRequest;
 
-export interface ReviewDecision {
+export type ToolItemDecision = { id: string; decision: "approve" | "reject" };
+export type ReviewDecision = { items: ToolItemDecision[] } | {
   decision:
     | "approve"
     | "reject"
     | "respond"
     | "stop";
   message?: string;
-}
+};
 
 export type TurnStatus =
   | "running"
@@ -68,6 +69,7 @@ export interface ConversationEvent {
 
 export interface CompletedMessageEvent {
   message: ChatMessage;
+  speech_text?: string;
 }
 
 export interface ProgressEvent {

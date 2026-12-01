@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-from typing import TYPE_CHECKING, AsyncIterator
+from typing import TYPE_CHECKING, AsyncIterator, Literal
 from uuid import uuid4
 
 from langgraph.errors import GraphDrained
@@ -33,7 +33,7 @@ from human_chat.logging_config import get_logger
 from human_chat.session_models import now_local
 
 if TYPE_CHECKING:
-    from human_chat.api.models import ReviewDecisionRequest
+    from human_chat.api.models import ItemizedReviewRequest, ReviewDecisionRequest
 
 
 logger = get_logger(__name__)
@@ -88,7 +88,7 @@ class ConversationService:
         self,
         turn_id: str,
         *,
-        decision: ReviewDecisionRequest,
+        decision: ReviewDecisionRequest | ItemizedReviewRequest,
     ) -> ConversationStream:
         async with self._lock:
             turn = self._require_turn(turn_id)
@@ -105,27 +105,29 @@ class ConversationService:
             )
 
     @staticmethod
-    def _resume_value(pending_review, request: ReviewDecisionRequest) -> dict:
-        decision = request.decision
+    def _resume_value(pending_review, request: ReviewDecisionRequest | ItemizedReviewRequest) -> dict:
+        if hasattr(request, "items") and pending_review.kind != "tool":
+            raise ReviewDecisionError("逐项决定只适用于工具确认。")
         if pending_review.kind == "tool":
-            if decision not in {"approve", "reject"}:
-                raise ReviewDecisionError("工具确认只支持批准或拒绝。")
-            if decision == "approve":
-                action = {"type": "approve"}
+            ids = [item["id"] for item in pending_review.public_payload["items"]]
+            rejection = "用户拒绝执行该工具调用，不要重试同一操作。"
+            if hasattr(request, "items"):
+                choices = {item.id: item.decision for item in request.items}
+                if len(request.items) != len(ids) or len(choices) != len(ids) or choices.keys() != set(ids):
+                    raise ReviewDecisionError("逐项决定与当前待审工具不匹配。")
+                decisions = [choices[item_id] for item_id in ids]
             else:
-                action = {
-                    "type": "reject",
-                    "message": request.message
-                    or "用户拒绝执行该工具调用，不要重试同一操作。",
-                }
-            return {
-                "decisions": [
-                    dict(action)
-                    for _ in range(pending_review.resume_action_count)
-                ]
-            }
+                if request.decision not in {"approve", "reject"}:
+                    raise ReviewDecisionError("工具确认只支持批准或拒绝。")
+                decisions = [request.decision] * len(ids)
+                rejection = request.message or rejection
+            return {"decisions": [
+                {"type": "approve"} if choice == "approve" else {"type": "reject", "message": rejection}
+                for choice in decisions
+            ]}
 
         if pending_review.kind == "user_input":
+            decision = request.decision
             if decision == "respond":
                 return {
                     "decisions": [{"type": "respond", "message": request.message}]
@@ -140,6 +142,26 @@ class ConversationService:
             raise ReviewDecisionError("用户输入请求只支持回答或停止。")
 
         raise ReviewDecisionError("无法识别确认请求。")
+
+    async def classify_review_speech(
+        self, turn_id: str, item_id: str, text: str,
+    ) -> Literal["approve", "reject"]:
+        """Interpret verified final speech; never submit or resume a review here."""
+        if not text.strip():
+            raise ReviewDecisionError("没有有效审核发言。")
+        async with self._lock:
+            turn = self._require_turn(turn_id)
+            review = turn.pending_review
+            if turn.status != TurnStatus.AWAITING_REVIEW or not review or review.kind != "tool":
+                raise TurnStateError("当前没有待确认的工具。")
+            item = next((it for it in review.public_payload["items"] if it["id"] == item_id), None)
+            if item is None:
+                raise ReviewDecisionError("当前待审批次中没有该工具。")
+        decision = await asyncio.to_thread(self._application.interpret_review_speech, item, text.strip())
+        async with self._lock:
+            if turn.pending_review is not review:
+                raise TurnStateError("该审核请求已经结束。")
+        return decision
 
     def _create_pending_review(self, payload):
         return create_pending_review(
@@ -365,8 +387,12 @@ class ConversationService:
             )
         )
         review = None
+        speech_text = None
         announced_stages: set[str] = set()
         for mode, data in stream:
+            if mode == "custom" and isinstance(data, dict) and "speech_text" in data:
+                speech_text = data["speech_text"]
+                continue
             if mode != "updates" or not isinstance(data, dict):
                 continue
             if control.drain_requested:
@@ -390,7 +416,8 @@ class ConversationService:
                                     "id": update["messages"][-1].id,
                                     "role": "assistant",
                                     "content": update["assistant_text"],
-                                }
+                                },
+                                **({"speech_text": speech_text} if speech_text else {}),
                             },
                         )
                     )

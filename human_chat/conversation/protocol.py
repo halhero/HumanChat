@@ -21,8 +21,11 @@ def extract_interrupt_payloads(update: dict) -> list[Any]:
         value = getattr(item, "value", None)
         if value is None and isinstance(item, dict):
             value = item.get("value", item)
-        if value is not None:
-            payloads.append(value)
+        if isinstance(value, dict):
+            interrupt_id = item.get("id") if isinstance(item, dict) else item.id
+            payloads.append({**value, "interrupt_id": interrupt_id})
+        elif value is not None:
+            raise ReviewDecisionError("无法识别确认请求。")
     return payloads
 
 
@@ -72,6 +75,9 @@ def create_pending_review(
             )
 
         request = build_tool_review(action_requests)
+        batch_id = payload.get("interrupt_id")
+        if not batch_id and any(not call.call_id for call in request.calls):
+            raise ReviewDecisionError("无法识别当前工具审批批次。")
         return PendingReview(
             kind="tool",
             public_payload={
@@ -80,7 +86,7 @@ def create_pending_review(
                 "description": "此操作可能影响外部数据，请确认后继续。",
                 "items": [
                     {
-                        "id": call.call_id or f"tool-{index}",
+                        "id": call.call_id or f"{batch_id}:{index}",
                         "title": call.name,
                         "description": (
                             "只读外部操作"
@@ -92,7 +98,6 @@ def create_pending_review(
                     for index, call in enumerate(request.calls)
                 ],
             },
-            resume_action_count=len(action_requests),
         )
 
     raise ReviewDecisionError("暂不支持这种确认请求。")

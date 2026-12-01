@@ -8,22 +8,19 @@ import {
 import type { VoiceCapabilities } from "../types";
 
 interface VoiceOptions {
+  initialAutoSpeak: boolean;
   onTranscription: (text: string) => void;
   onError: (message: string) => void;
 }
 
-const AUTO_SPEAK_KEY = "human-chat:auto-speak";
-
-export function useVoice({ onTranscription, onError }: VoiceOptions) {
+export function useVoice({ initialAutoSpeak, onTranscription, onError }: VoiceOptions) {
   const [capabilities, setCapabilities] =
     useState<VoiceCapabilities | null>(null);
   const [recording, setRecording] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
   const [speechLoadingId, setSpeechLoadingId] = useState<string | null>(null);
   const [speakingId, setSpeakingId] = useState<string | null>(null);
-  const [autoSpeak, setAutoSpeak] = useState(
-    () => localStorage.getItem(AUTO_SPEAK_KEY) === "true",
-  );
+  const [autoSpeak, setAutoSpeak] = useState(initialAutoSpeak);
 
   const onTranscriptionRef = useRef(onTranscription);
   const onErrorRef = useRef(onError);
@@ -46,7 +43,6 @@ export function useVoice({ onTranscription, onError }: VoiceOptions) {
 
   useEffect(() => {
     autoSpeakRef.current = autoSpeak;
-    localStorage.setItem(AUTO_SPEAK_KEY, String(autoSpeak));
   }, [autoSpeak]);
 
   useEffect(() => {
@@ -282,6 +278,7 @@ export function useVoice({ onTranscription, onError }: VoiceOptions) {
     transcribing,
     speechLoadingId,
     speakingId,
+    stopPlayback,
     autoSpeak,
     toggleAutoSpeak: () => setAutoSpeak((current) => !current),
     toggleRecording: () => (recording ? stopRecording() : void startRecording()),
