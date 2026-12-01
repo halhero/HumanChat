@@ -34,6 +34,7 @@ from human_chat.memory.service import LongTermMemoryService
 from human_chat.messages import new_source
 from human_chat.request_understanding import TriageDecision
 from human_chat.tool_provider import RegisteredTool, ToolPolicy, ToolRegistry
+from human_chat.tool_search import ToolSearch
 from tests.test_memory_context import AssessmentModel
 from tests.test_memory_maintenance import operation
 
@@ -61,7 +62,7 @@ class FakeChatModel:
         parent = self
 
         class StructuredModel:
-            def invoke(self, messages):
+            def invoke(self, messages, **kwargs):
                 parent.understanding_calls.append(list(messages))
                 if parent._understanding_responses:
                     result = parent._understanding_responses.pop(0)
@@ -125,7 +126,7 @@ def _build_test_graph(
             selector,
             active_settings,
         ),
-        tool_registry=registry or ToolRegistry([]),
+        tool_search=ToolSearch(registry or ToolRegistry([]), SimpleNamespace(embed_documents=lambda texts: [[1.0]] * len(texts))),
         character=character or Character(id="fixture", name="Fixture", system_prompt="Test.", reply_language="zh"),
     )
 
@@ -453,11 +454,35 @@ def test_plan_execute_runs_ordered_steps_without_leaking_agent_messages(monkeypa
         "已整理配置摘要。",
     ]
     assert len(model.calls) == 3
+    assert len(model.understanding_calls) == 2
+    assert "tool_capabilities" not in json.loads(model.understanding_calls[1][-1].content)
     assert not any(isinstance(message, ToolMessage) for message in model.calls[1])
     assert [message.content for message in result["messages"]] == [
         "读取配置并整理",
         "计划中的两个步骤已完成。",
     ]
+
+
+@pytest.mark.parametrize("outcome", ["continue", "revise"])
+def test_capability_queries_filter_hints_and_replan_scope(monkeypatch, outcome):
+    step = {"instruction": "查看上下文", "success_criteria": "得到内容", "review_after": True,
+            "suggested_tool_names": ["invented", "lookup_context"]}
+    last = {**step, "review_after": False}
+    def done(i):
+        return AIMessage(content="", tool_calls=[{"name": "StepResultSubmission", "id": i,
+                         "args": {"status": "completed", "result": "得到内容"}}])
+    model = FakeChatModel([done("a"), done("b"), AIMessage(content="完成")], [
+        {"outcome": "resolved", "resolved_request": "读取", "execution_mode": "plan_execute"},
+        {"queries": ["读取", "查找"]}, {"steps": [step, last]},
+        {"outcome": outcome, **({"remaining_steps": [last]} if outcome == "revise" else {})},
+    ])
+    app = _build_test_graph(monkeypatch, model, ToolRegistry([RegisteredTool(lookup_context, "test")]))
+    result = app.invoke({"question": "读取"})
+    searches = json.loads(model.understanding_calls[2][-1].content)["capability_results"]
+    assert [s["query"] for s in searches] == ["读取", "查找"]
+    assert len(model.understanding_calls) == 4
+    assert [r.step.suggested_tool_names for r in result["step_history"]] == [
+        ["lookup_context"], ["lookup_context"] if outcome == "continue" else []]
 
 
 def test_plan_review_after_uses_replan_finish_without_rewriting_history(monkeypatch):

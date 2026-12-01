@@ -1,4 +1,5 @@
 import json
+from dataclasses import asdict
 from typing import Literal
 
 from langchain.agents import create_agent
@@ -22,6 +23,8 @@ from human_chat.execution import (
     REPLAN_PROMPT,
     SUMMARY_PLAN_PROMPT,
     ExecutionPlan,
+    InitialPlanningResult,
+    CapabilityQueries,
     ReplanDecision,
     StepExecutionRecord,
     StepResultSubmission,
@@ -30,12 +33,13 @@ from human_chat.execution import (
 from human_chat.logging_config import get_logger
 from human_chat.llm import create_chat_model
 from human_chat.memory.retrieval import MemoryRetriever
-from human_chat.memory.request import assemble_request, context_references, recent_history
+from human_chat.memory.request import assemble_request, check_request_budget, context_references, recent_history
 from human_chat.memory.service import MemoryService
 from human_chat.messages import SourceMessage, new_source
 from human_chat.request_understanding import invoke_request_understanding
 from human_chat.schemas import ChatState
-from human_chat.tool_provider import ToolRegistry, create_tool_registry
+from human_chat.tool_provider import ToolRegistry
+from human_chat.tool_search import ToolSearch
 
 
 logger = get_logger(__name__)
@@ -127,13 +131,13 @@ def build_graph(
     memory_retriever: MemoryRetriever,
     context_builder,
     checkpointer=None,
-    tool_registry: ToolRegistry | None = None,
+    tool_search: ToolSearch,
     character: Character | None = None,
 ):
     settings = settings or load_settings()
     active_character = character or load_character(settings.character_path)
     llm = create_chat_model(settings)
-    active_tool_registry = tool_registry or create_tool_registry()
+    active_tool_registry = tool_search.registry
     # Graph 只消费统一注册表中的 LangChain Tool，不区分本地实现和 MCP 来源。
     # 来源、安全策略和同步/异步适配都已在 Provider 层完成。
     project_tools = active_tool_registry.get_tools()
@@ -242,23 +246,30 @@ def build_graph(
             raise RuntimeError("Agent did not return a user-facing reply")
         return {"assistant_text": assistant_text}
 
+    def planning_call(prompt, payload, schema):
+        messages = [SystemMessage(content=prompt), HumanMessage(content=json.dumps(payload, ensure_ascii=False))]
+        check_request_budget(messages, [], settings)
+        options = {"extra_body": {"enable_thinking": False}} if settings.llm_model.startswith("qwen") else {}
+        return _structured_result(llm.with_structured_output(schema, method="json_mode").invoke(messages, **options), schema)
+
     def create_plan(state: ChatState):
-        result = llm.with_structured_output(ExecutionPlan).invoke([
-            SystemMessage(content=CREATE_PLAN_PROMPT),
-            HumanMessage(content=json.dumps({
-                "resolved_request": state.resolved_request,
-                "memory_context": state.memory_context,
-                "tool_capabilities": tool_capabilities,
-                "max_steps": settings.plan_initial_max_steps,
-            }, ensure_ascii=False)),
-        ])
-        plan = _structured_result(result, ExecutionPlan)
+        payload = {"resolved_request": state.resolved_request, "memory_context": state.memory_context,
+                   "max_steps": settings.plan_initial_max_steps}
+        plan = planning_call(CREATE_PLAN_PROMPT, payload, InitialPlanningResult).root
+        hits = set()
+        if isinstance(plan, CapabilityQueries):
+            results = tool_search.search(plan.queries)
+            hits = {c["name"] for r in results for c in r.candidates}
+            plan = planning_call(CREATE_PLAN_PROMPT, {**payload, "capability_results": [asdict(r) for r in results]},
+                                 ExecutionPlan)
         if len(plan.steps) > settings.plan_initial_max_steps:
             raise ValueError(
                 "planner returned more steps than plan_initial_max_steps"
             )
         return {
-            "remaining_steps": plan.steps,
+            "remaining_steps": [step.model_copy(update={"suggested_tool_names": list(dict.fromkeys(
+                name for name in step.suggested_tool_names if name in hits
+            ))}) for step in plan.steps],
             "step_history": [],
             "step_used_ask_user": False,
             "plan_end_reason": None,
@@ -358,9 +369,7 @@ def build_graph(
     def replan_or_finish(
         state: ChatState,
     ) -> Command[Literal["before_plan_step", "summarize_plan_result"]]:
-        result = llm.with_structured_output(ReplanDecision).invoke([
-            SystemMessage(content=REPLAN_PROMPT),
-            HumanMessage(content=json.dumps({
+        decision = planning_call(REPLAN_PROMPT, {
                 "resolved_request": state.resolved_request,
                 "memory_context": state.memory_context,
                 "tool_capabilities": tool_capabilities,
@@ -374,9 +383,7 @@ def build_graph(
                     settings.plan_hard_execution_limit
                     - len(state.step_history)
                 ),
-            }, ensure_ascii=False)),
-        ])
-        decision = _structured_result(result, ReplanDecision).root
+            }, ReplanDecision).root
         if decision.outcome == "continue":
             return Command(
                 update={"step_used_ask_user": False},
@@ -385,7 +392,7 @@ def build_graph(
         if decision.outcome == "revise":
             return Command(
                 update={
-                    "remaining_steps": decision.remaining_steps,
+                    "remaining_steps": [s.model_copy(update={"suggested_tool_names": []}) for s in decision.remaining_steps],
                     "step_used_ask_user": False,
                 },
                 goto="before_plan_step",

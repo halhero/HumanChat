@@ -17,6 +17,7 @@ from human_chat.checkpointing import CheckpointerResource, open_checkpointer
 from human_chat.config import Settings
 from human_chat.graph import build_graph
 from human_chat.llm import create_chat_model, create_embeddings
+from human_chat.tool_search import ToolSearch
 from human_chat.logging_config import get_logger
 from human_chat.memory.context import MemoryContextBuilder
 from human_chat.memory.formation import MemoryFormation
@@ -497,7 +498,7 @@ def open_human_chat_application(
             checkpointer=checkpoint.saver,
             memory_service=memory.service,
             memory_retriever=memory.retriever,
-            tool_registry=tool_registry,
+            tool_search=ToolSearch(tool_registry, embeddings),
             character=character,
             context_builder=MemoryContextBuilder(memory.retriever, memory_llm, settings),
         )

@@ -111,9 +111,18 @@ def _selected_memory_record(entry, item):
     }
 
 
+def _fits_budget(messages, schemas, settings):
+    payload = {"messages": [m.model_dump(mode="json") for m in messages], "tools": schemas}
+    return payload_tokens(payload) + 128 <= settings.chat_context_tokens - settings.chat_output_tokens
+
+
+def check_request_budget(messages, tools, settings):
+    if not _fits_budget(messages, [convert_to_openai_tool(t) for t in tools], settings):
+        raise MemoryBudgetError("Model messages and tool definitions exceed the chat input budget")
+
+
 def assemble_request(system_prompt, history, current, references, service, tools, settings):
     schemas = [convert_to_openai_tool(tool) for tool in tools]
-    available = settings.chat_context_tokens - settings.chat_output_tokens
     diagnostics = list(references.get("diagnostics", []))
     parent_ids = list(dict.fromkeys(
         entry["parent_id"]
@@ -130,7 +139,7 @@ def assemble_request(system_prompt, history, current, references, service, tools
 
     def fits(records, previous):
         messages = request(records, previous)
-        return payload_tokens({"messages": [m.model_dump(mode="json") for m in messages], "tools": schemas}) + 128 <= available
+        return _fits_budget(messages, schemas, settings)
 
     if not fits([], []):
         raise MemoryBudgetError("Current question, tool results and tool definitions exceed the chat input budget")
