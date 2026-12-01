@@ -3,9 +3,7 @@ from dataclasses import asdict
 from typing import Literal
 
 from langchain.agents import create_agent
-from langchain.agents.middleware import (
-    ToolCallLimitMiddleware,
-)
+from langchain.agents.middleware import ToolCallLimitMiddleware
 from langchain.agents.middleware.tool_call_limit import ToolCallLimitExceededError
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig
@@ -40,7 +38,7 @@ from human_chat.request_understanding import invoke_request_understanding
 from human_chat.schemas import ChatState
 from human_chat.tool_provider import ToolRegistry
 from human_chat.tool_search import ToolSearch
-from human_chat.tool_discovery import ExecutorReview, ToolDiscovery, make_search_tool
+from human_chat.tool_discovery import ExecutorReview, StepToolLimit, ToolDiscovery, make_search_tool
 
 
 logger = get_logger(__name__)
@@ -153,7 +151,9 @@ def build_graph(
             ToolDiscovery(active_tool_registry, settings),
             ExecutorReview(interrupt_on=policies),
             ToolCallLimitMiddleware(
-                run_limit=settings.react_tool_call_limit,
+                # The child graph is scoped to one invocation; its thread counter
+                # survives approval, unlike the framework's untracked run counter.
+                thread_limit=settings.react_tool_call_limit,
                 exit_behavior="continue",
             ),
         ],
@@ -166,8 +166,8 @@ def build_graph(
         middleware=[
             ToolDiscovery(active_tool_registry, settings),
             ExecutorReview(interrupt_on=policies),
-            ToolCallLimitMiddleware(
-                run_limit=settings.plan_step_tool_call_limit,
+            StepToolLimit(
+                thread_limit=settings.plan_step_tool_call_limit,
                 exit_behavior="error",
             ),
         ],
@@ -248,7 +248,8 @@ def build_graph(
         messages = [SystemMessage(content=prompt), HumanMessage(content=json.dumps(payload, ensure_ascii=False))]
         check_request_budget(messages, [], settings)
         options = {"extra_body": {"enable_thinking": False}} if settings.llm_model.startswith("qwen") else {}
-        return _structured_result(llm.with_structured_output(schema, method="json_mode").invoke(messages, **options), schema)
+        model = llm.with_structured_output(schema)
+        return _structured_result(model.invoke(messages, **options), schema)
 
     def create_plan(state: ChatState):
         payload = {"resolved_request": state.resolved_request, "memory_context": state.memory_context,
@@ -264,10 +265,10 @@ def build_graph(
             raise ValueError(
                 "planner returned more steps than plan_initial_max_steps"
             )
+        for step in plan.steps:
+            step.suggested_tool_names = list(dict.fromkeys(name for name in step.suggested_tool_names if name in hits))
         return {
-            "remaining_steps": [step.model_copy(update={"suggested_tool_names": list(dict.fromkeys(
-                name for name in step.suggested_tool_names if name in hits
-            ))}) for step in plan.steps],
+            "remaining_steps": plan.steps,
             "step_history": [],
             "step_used_ask_user": False,
             "plan_end_reason": None,

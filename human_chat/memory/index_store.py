@@ -529,5 +529,3 @@ def _postgres_document(row) -> MemoryIndexEntry:
         id=row[0], parent_id=row[1], parent_version=row[2], version=row[3], text=row[4], status=row[5],
         assertion=assertion, observed_at=row[7], ended_at=row[8], identity_key=row[9],
     )
-
-

@@ -41,7 +41,10 @@ class ToolSearch:
     def _unit(row, dimension: int):
         if row is None:
             return None
-        vector = np.asarray(row, dtype=np.float32)
+        try:
+            vector = np.asarray(row, dtype=np.float32)
+        except (ValueError, TypeError):
+            return None
         if vector.ndim != 1 or not vector.size or (dimension and dimension != vector.size):
             return None
         norm = np.linalg.norm(vector)
@@ -87,5 +90,7 @@ class ToolSearch:
             eligible = np.flatnonzero(scores >= 0.30)
             for i in eligible[np.argsort(-scores[eligible], kind="stable")[:3]]:
                 registration = self.registry.get_registration(names[i])
-                result.candidates.append({"name": registration.name, "description": registration.description})
+                # Index the whole description, but a candidate is not the tool schema.
+                summary = (registration.description or "").partition("\n")[0]
+                result.candidates.append({"name": registration.name, "description": summary[:240]})
         return results

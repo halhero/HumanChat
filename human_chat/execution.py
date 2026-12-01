@@ -31,6 +31,7 @@ CREATE_PLAN_PROMPT = """
 
 规则：
 1. 只输出一个 JSON 对象：{"queries":["所需能力与必要条件"]} 或 {"steps":[{"instruction":"…","success_criteria":"…","review_after":false,"suggested_tool_names":[]}]}。若输入已有 capability_results，只输出计划，不再次查询。
+   queries 的每一项必须是直接送给向量模型的纯文本字符串，不能用 action、description 等字段包成对象。例如 {"queries":["从扫描 PDF 图像中提取表格的行项目"]}。
 2. steps 必须按执行顺序排列，数量为 1..max_steps；只生成线性计划，不生成并行、分支、DAG 或依赖图。
 3. 每个步骤必须具有独立执行价值，不把一次自然操作拆成无意义小步。
 4. instruction 写明本步骤要取得的结果，不写推理过程或预设具体工具参数。

@@ -46,3 +46,13 @@ def test_unpairable_batch_and_query_failure_do_not_corrupt_index():
     assert search.search(["q"])[0].error
     result, = search.search(["q"])
     assert not result.error and not result.candidates and not result.partial_coverage
+
+
+def test_cutoff_is_applied_before_rounding():
+    class Embeddings:
+        def embed_documents(self, texts):
+            xs = [0.29999, 0.30] if len(texts) == 2 else [1.0]
+            return [[x, (1 - x*x)**0.5] for x in xs]
+
+    result, = ToolSearch(registry("below", "at"), Embeddings()).search(["query"])
+    assert [c["name"] for c in result.candidates] == ["at"]

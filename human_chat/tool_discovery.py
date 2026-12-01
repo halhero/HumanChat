@@ -4,13 +4,14 @@ import json
 from dataclasses import asdict
 from typing import Annotated
 
-from langchain.agents.middleware import AgentMiddleware, AgentState, HumanInTheLoopMiddleware
+from langchain.agents.middleware import AgentMiddleware, AgentState, HumanInTheLoopMiddleware, ToolCallLimitMiddleware
 from langchain.tools import ToolRuntime, tool
 from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.types import Command
 
 from human_chat.memory.request import check_request_budget
 from human_chat.tool_search import ToolSearch
+from human_chat.execution import StepResultSubmission
 
 
 def _merge_names(previous: list[str], added: list[str]) -> list[str]:
@@ -65,8 +66,10 @@ class ExecutorReview(HumanInTheLoopMiddleware):
         if index is None:
             return None
         reply = messages[index]
+        completed = {m.tool_call_id for m in messages[index + 1:] if isinstance(m, ToolMessage)}
         visible = {"ask_user", *state["loaded_tool_names"]}
-        pending = [c for c in reply.tool_calls if c["name"] in visible and c["name"] in self.interrupt_on]
+        pending = [c for c in reply.tool_calls
+                   if c["id"] not in completed and c["name"] in visible and c["name"] in self.interrupt_on]
         if not pending:
             return None
         # approve/reject/respond never edit the call. Only return the new tool results,
@@ -74,3 +77,10 @@ class ExecutorReview(HumanInTheLoopMiddleware):
         view = reply.model_copy(update={"tool_calls": pending})
         update = super().after_model({**state, "messages": [view]}, runtime)
         return {"messages": update["messages"][1:]}
+
+
+class StepToolLimit(ToolCallLimitMiddleware):
+    def _matches_tool_filter(self, tool_call):
+        # In ToolStrategy the final structured response is encoded as a tool call,
+        # but the executor does not perform an external action to return its result.
+        return tool_call["name"] != StepResultSubmission.__name__
