@@ -1,6 +1,19 @@
-from langchain_openai import ChatOpenAI
+from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 
 from human_chat.config import Settings
+
+
+def create_embeddings(settings: Settings) -> OpenAIEmbeddings:
+    return OpenAIEmbeddings(
+        model=settings.memory_embedding_model,
+        base_url=settings.memory_embedding_base_url or settings.llm_base_url,
+        api_key=settings.memory_embedding_api_key or settings.openai_api_key,
+        check_embedding_ctx_length=False,
+        chunk_size=10,
+        max_retries=1,
+        request_timeout=settings.llm_timeout_seconds,
+        model_kwargs={"encoding_format": "float"},
+    )
 
 
 def create_chat_model(settings: Settings, *, for_memory: bool = False) -> ChatOpenAI:

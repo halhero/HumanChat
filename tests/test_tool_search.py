@@ -1,0 +1,48 @@
+from types import SimpleNamespace
+
+from human_chat.tool_provider import RegisteredTool, ToolRegistry
+from human_chat.tool_search import ToolSearch
+
+
+def registry(*names):
+    return ToolRegistry([RegisteredTool(SimpleNamespace(name=n, description=n), "test") for n in names])
+
+
+def test_partial_index_repair_keeps_row_identity_and_raw_cutoff():
+    calls = []
+
+    class Embeddings:
+        def embed_documents(self, texts):
+            calls.append(texts)
+            return {
+                ("a: a", "b: b", "c: c", "d: d", "e: e"):
+                    [[1, 0], [], [0.2999, 0.95397], [0.8, 0.6], [0.6, 0.8]],
+                ("b: b",): [[0, 2]],
+                ("x", "y"): [[3, 0], [0, 1]],
+            }[tuple(texts)]
+
+    search = ToolSearch(registry("a", "b", "c", "d", "e", "ask_user"), Embeddings())
+    first, second = search.search(["x", "y"])
+    assert first.partial_coverage and second.partial_coverage
+    assert [c["name"] for c in first.candidates] == ["a", "d", "e"]
+    first, second = search.search(["x", "y"])
+    assert not first.partial_coverage
+    assert [c["name"] for c in second.candidates] == ["b", "c", "e"]
+    assert calls[2:] == [["b: b"], ["x", "y"]]
+
+
+def test_unpairable_batch_and_query_failure_do_not_corrupt_index():
+    class Embeddings:
+        batches = iter([[[1, 0]], [[1, 0], [0, 1]], RuntimeError(), [[-1, -1]]])
+
+        def embed_documents(self, texts):
+            batch = next(self.batches)
+            if isinstance(batch, Exception):
+                raise batch
+            return batch
+
+    search = ToolSearch(registry("a", "b"), Embeddings())
+    assert search.search(["q"])[0].error
+    assert search.search(["q"])[0].error
+    result, = search.search(["q"])
+    assert not result.error and not result.candidates and not result.partial_coverage

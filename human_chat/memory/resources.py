@@ -7,7 +7,6 @@ from human_chat.config import Settings
 from human_chat.memory.index_store import (
     PostgresMemoryIndexStore,
     SqliteMemoryIndexStore,
-    create_embeddings,
 )
 from human_chat.memory.repository import (
     LangGraphMemoryRepository,
@@ -34,13 +33,11 @@ def _embedding_configuration(settings: Settings) -> str:
     return f"{settings.memory_embedding_base_url or settings.llm_base_url}|{settings.memory_embedding_model}"
 
 
-def _embeddings(settings: Settings):
-    return create_embeddings(settings) if settings.memory_semantic_enabled else None
-
-
 @contextmanager
 def open_memory_resource(
     settings: Settings,
+    *,
+    embeddings,
     backend: str | None = None,
 ) -> Iterator[MemoryResource]:
     selected_backend = (backend or settings.memory_backend).strip().lower()
@@ -51,7 +48,7 @@ def open_memory_resource(
         repository = SqliteMemoryRepository(settings.memory_path)
         index_store = SqliteMemoryIndexStore(
             memory_sidecar_path(settings.memory_path, "search"),
-            _embeddings(settings),
+            embeddings,
             configuration,
         )
         service = LongTermMemoryService(repository, namespace, index_store)
@@ -71,7 +68,7 @@ def open_memory_resource(
     if selected_backend == "memory":
         from langgraph.store.memory import InMemoryStore
 
-        index_store = SqliteMemoryIndexStore(None, _embeddings(settings), configuration)
+        index_store = SqliteMemoryIndexStore(None, embeddings, configuration)
         service = LongTermMemoryService(
             LangGraphMemoryRepository(InMemoryStore()),
             namespace,
@@ -102,7 +99,7 @@ def open_memory_resource(
         index_store = PostgresMemoryIndexStore(
             settings.memory_postgres_uri,
             namespace,
-            _embeddings(settings),
+            embeddings,
             configuration,
         )
         try:

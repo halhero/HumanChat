@@ -16,7 +16,7 @@ from human_chat.character import load_character
 from human_chat.checkpointing import CheckpointerResource, open_checkpointer
 from human_chat.config import Settings
 from human_chat.graph import build_graph
-from human_chat.llm import create_chat_model
+from human_chat.llm import create_chat_model, create_embeddings
 from human_chat.logging_config import get_logger
 from human_chat.memory.context import MemoryContextBuilder
 from human_chat.memory.formation import MemoryFormation
@@ -484,9 +484,10 @@ def open_human_chat_application(
 
     repository = session_repository or create_session_repository(settings)
     character = load_character(settings.character_path)
+    embeddings = create_embeddings(settings)
     with (
         open_checkpointer(settings, backend=checkpoint_backend) as checkpoint,
-        open_memory_resource(settings) as memory,
+        open_memory_resource(settings, embeddings=embeddings if settings.memory_semantic_enabled else None) as memory,
         open_tool_registry(settings) as tool_registry,
         open_voice_resource(settings, character) as voice,
     ):

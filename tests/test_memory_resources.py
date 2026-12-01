@@ -10,7 +10,7 @@ from tests.test_memory_maintenance import remember
 def test_sqlite_memory_resource_is_persistent(tmp_path):
     settings = Settings(memory_path=tmp_path / "memory.sqlite", memory_backend="sqlite", memory_semantic_enabled=False)
 
-    with open_memory_resource(settings) as resource:
+    with open_memory_resource(settings, embeddings=None) as resource:
         assert resource.backend == "sqlite"
         assert resource.persistent
         assert resource.service._index_writer is resource.retriever._index_reader
@@ -26,7 +26,7 @@ def test_sqlite_memory_resource_is_persistent(tmp_path):
 def test_memory_store_resource_uses_langgraph_store(tmp_path):
     settings = Settings(memory_path=tmp_path / "memory.sqlite", memory_backend="memory", memory_semantic_enabled=False)
 
-    with open_memory_resource(settings) as resource:
+    with open_memory_resource(settings, embeddings=None) as resource:
         assert resource.backend == "memory"
         assert not resource.persistent
         assert resource.service._index_writer is resource.retriever._index_reader
