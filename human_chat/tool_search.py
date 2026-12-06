@@ -9,9 +9,6 @@ from langchain_core.embeddings import Embeddings
 from human_chat.tool_provider import ToolRegistry
 
 
-BASE_TOOL_NAMES = {"ask_user", "search_tools"}
-
-
 @dataclass
 class SearchResult:
     query: str
@@ -22,9 +19,10 @@ class SearchResult:
 
 class ToolSearch:
     def __init__(self, registry: ToolRegistry, embeddings: Embeddings):
-        self.registry = registry
+        self._registry = registry
         self._embeddings = embeddings
-        self._missing: list[str] | None = None
+        self._missing: list[str] = []
+        self._position = 0
         self._names: tuple[str, ...] = ()
         self._matrix = np.empty((0, 0), dtype=np.float32)
         self._lock = Lock()
@@ -52,10 +50,11 @@ class ToolSearch:
 
     def _index(self):
         with self._lock:
-            if self._missing is None:
-                self._missing = [t.name for t in self.registry.registrations() if t.name not in BASE_TOOL_NAMES]
+            batch = self._registry.registrations_since(self._position)
+            self._position += len(batch)
+            self._missing.extend(t.name for t in batch)
             if self._missing:
-                rows = self._vectors([f"{n}: {self.registry.get_registration(n).description}" for n in self._missing])
+                rows = self._vectors([f"{n}: {self._registry.get_registration(n).description}" for n in self._missing])
                 names, vectors, missing = [], [], []
                 dim = self._matrix.shape[1]
                 for name, row in zip(self._missing, rows, strict=True):
@@ -89,7 +88,7 @@ class ToolSearch:
             scores = matrix @ unit
             eligible = np.flatnonzero(scores >= 0.30)
             for i in eligible[np.argsort(-scores[eligible], kind="stable")[:3]]:
-                registration = self.registry.get_registration(names[i])
+                registration = self._registry.get_registration(names[i])
                 # Index the whole description, but a candidate is not the tool schema.
                 summary = (registration.description or "").partition("\n")[0]
                 result.candidates.append({"name": registration.name, "description": summary[:240]})

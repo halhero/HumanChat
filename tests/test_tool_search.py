@@ -56,3 +56,20 @@ def test_cutoff_is_applied_before_rounding():
 
     result, = ToolSearch(registry("below", "at"), Embeddings()).search(["query"])
     assert [c["name"] for c in result.candidates] == ["at"]
+
+
+def test_index_cursor_only_advances_by_the_snapshot_it_embedded():
+    catalog = registry("a")
+    calls = []
+
+    class Embeddings:
+        def embed_documents(self, texts):
+            calls.append(texts)
+            if texts == ["a: a"]:
+                catalog.register_many(registry("b").registrations())
+            return [[1.0] for _ in texts]
+
+    search = ToolSearch(catalog, Embeddings())
+    assert [c["name"] for c in search.search(["q"])[0].candidates] == ["a"]
+    assert [c["name"] for c in search.search(["q"])[0].candidates] == ["a", "b"]
+    assert calls == [["a: a"], ["q"], ["b: b"], ["q"]]

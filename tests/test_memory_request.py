@@ -1,4 +1,5 @@
 import json
+from types import SimpleNamespace
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -25,7 +26,6 @@ from human_chat.memory.retrieval import MemoryRetriever
 from human_chat.memory.service import LongTermMemoryService
 from human_chat.memory.tokens import MemoryBudgetError, payload_tokens
 from human_chat.tool_provider import ToolRegistry
-from human_chat.tool_search import ToolSearch
 from tests.test_graph import FakeChatModel
 from tests.test_memory_context import AssessmentModel
 from tests.test_memory_maintenance import operation, remember
@@ -261,7 +261,8 @@ def test_selected_memory_reaches_real_graph_model_input(monkeypatch, tmp_path):
         settings,
         memory_service=service,
         memory_retriever=retriever,
-        tool_search=ToolSearch(ToolRegistry([]), None),
+        tool_registry=ToolRegistry(),
+        tool_search=SimpleNamespace(search=lambda queries: []),
         context_builder=MemoryContextBuilder(retriever, selector, settings),
     )
     assert graph.invoke({"question": "代码审查Python"})["assistant_text"] == "风险结论"

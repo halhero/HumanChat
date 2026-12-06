@@ -54,14 +54,6 @@ TOOL_CALLING_PROMPT = """
 """ + DISCOVERY_PROMPT
 
 
-def _project_tool_interrupts(registry: ToolRegistry) -> dict[str, dict]:
-    return {
-        registration.name: {"allowed_decisions": ["approve", "reject"]}
-        for registration in registry.registrations()
-        if registration.policy.requires_confirmation
-    }
-
-
 def _tool_capabilities(registry: ToolRegistry) -> list[dict]:
     return [
         {
@@ -132,24 +124,21 @@ def build_graph(
     context_builder,
     checkpointer=None,
     tool_search: ToolSearch,
+    tool_registry: ToolRegistry,
     character: Character | None = None,
 ):
     settings = settings or load_settings()
     active_character = character or load_character(settings.character_path)
     llm = create_chat_model(settings)
-    active_tool_registry = tool_search.registry
     # Graph 只消费统一注册表中的 LangChain Tool，不区分本地实现和 MCP 来源。
     # 来源、安全策略和同步/异步适配都已在 Provider 层完成。
     base_tools = [make_search_tool(tool_search), ask_user]
-    policies = {**_project_tool_interrupts(active_tool_registry),
-                "ask_user": {"allowed_decisions": ["respond", "reject"]}}
-    business_names = {t.name for t in active_tool_registry.registrations()} - {t.name for t in base_tools}
     react_agent = create_agent(
         model=llm,
         tools=base_tools,
         middleware=[
-            ToolDiscovery(active_tool_registry, settings),
-            ExecutorReview(interrupt_on=policies),
+            ToolDiscovery(tool_registry, settings),
+            ExecutorReview(tool_registry),
             ToolCallLimitMiddleware(
                 # The child graph is scoped to one invocation; its thread counter
                 # survives approval, unlike the framework's untracked run counter.
@@ -164,8 +153,8 @@ def build_graph(
         tools=base_tools,
         response_format=StepResultSubmission,
         middleware=[
-            ToolDiscovery(active_tool_registry, settings),
-            ExecutorReview(interrupt_on=policies),
+            ToolDiscovery(tool_registry, settings),
+            ExecutorReview(tool_registry),
             StepToolLimit(
                 thread_limit=settings.plan_step_tool_call_limit,
                 exit_behavior="error",
@@ -173,7 +162,6 @@ def build_graph(
         ],
         name="human_chat_plan_step",
     )
-    tool_capabilities = _tool_capabilities(active_tool_registry)
 
     def initialize_turn(state: ChatState, config: RunnableConfig):
         source = SourceMessage.model_validate(state.input_source) if state.input_source else None
@@ -307,7 +295,7 @@ def build_graph(
         try:
             result = plan_step_agent.invoke(
                 {
-                    "loaded_tool_names": [name for name in step.suggested_tool_names if name in business_names],
+                    "loaded_tool_names": [name for name in step.suggested_tool_names if name in tool_registry],
                     "messages": [
                         SystemMessage(content=PLAN_STEP_PROMPT + (
                             f"\n调用 ask_user 时，请用 {active_character.reply_language} 撰写问题。"
@@ -372,7 +360,7 @@ def build_graph(
         decision = planning_call(REPLAN_PROMPT, {
                 "resolved_request": state.resolved_request,
                 "memory_context": state.memory_context,
-                "tool_capabilities": tool_capabilities,
+                "tool_capabilities": _tool_capabilities(tool_registry),
                 "step_history": [
                     record.model_dump() for record in state.step_history
                 ],

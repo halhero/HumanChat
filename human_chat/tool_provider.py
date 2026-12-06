@@ -1,7 +1,12 @@
 from dataclasses import dataclass
+from threading import Lock
 from typing import Any, Protocol
 
+from human_chat.logging_config import get_logger
 from human_chat.tools import get_project_tools
+
+
+logger = get_logger(__name__)
 
 
 @dataclass(frozen=True)
@@ -23,25 +28,6 @@ class RegisteredTool:
     @property
     def description(self) -> str:
         return self.tool.description
-
-
-@dataclass(frozen=True)
-class ToolMetadata:
-    name: str
-    description: str
-    source: str
-    read_only: bool = True
-    requires_confirmation: bool = False
-
-    @classmethod
-    def from_registration(cls, registration: RegisteredTool) -> "ToolMetadata":
-        return cls(
-            name=registration.name,
-            description=registration.description,
-            source=registration.source,
-            read_only=registration.policy.read_only,
-            requires_confirmation=registration.policy.requires_confirmation,
-        )
 
 
 class ToolProvider(Protocol):
@@ -71,9 +57,32 @@ class LocalProjectToolProvider:
 
 
 class ToolRegistry:
-    def __init__(self, registrations: list[RegisteredTool]):
-        self._registrations = list(registrations)
-        self._by_name = self._index_by_name(self._registrations)
+    def __init__(self, registrations=()):
+        self._lock = Lock()
+        self._registrations: list[RegisteredTool] = []
+        self._by_name: dict[str, RegisteredTool] = {}
+        self.register_many(registrations)
+
+    def register_many(self, registrations) -> int:
+        added = 0
+        with self._lock:
+            for entry in registrations:
+                name = entry.name
+                if not name or not name.strip():
+                    reason = "empty name"
+                elif name in {"ask_user", "search_tools"}:
+                    reason = "reserved tool name"
+                elif name in self._by_name:
+                    reason = f"name already registered by {self._by_name[name].source}"
+                elif not entry.description or not entry.description.strip():
+                    reason = "empty description"
+                else:
+                    self._by_name[name] = entry
+                    self._registrations.append(entry)
+                    added += 1
+                    continue
+                logger.warning("Skipping tool %r from %s: %s", name, entry.source, reason)
+        return added
 
     @classmethod
     def from_providers(cls, providers: list[ToolProvider]) -> "ToolRegistry":
@@ -82,40 +91,26 @@ class ToolRegistry:
             registrations.extend(provider.load_tools())
         return cls(registrations)
 
-    def get_tools(self) -> list[Any]:
-        return [registration.tool for registration in self._registrations]
-
     def registrations(self) -> tuple[RegisteredTool, ...]:
-        return tuple(self._registrations)
+        return self.registrations_since(0)
 
-    def describe_tools(self) -> list[ToolMetadata]:
-        return [
-            ToolMetadata.from_registration(registration)
-            for registration in self._registrations
-        ]
+    def registrations_since(self, position: int) -> tuple[RegisteredTool, ...]:
+        with self._lock:
+            return tuple(self._registrations[position:])
+
+    def __contains__(self, name: str) -> bool:
+        with self._lock:
+            return name in self._by_name
 
     def get_tool(self, name: str) -> Any:
         return self.get_registration(name).tool
 
     def get_registration(self, name: str) -> RegisteredTool:
         try:
-            return self._by_name[name]
+            with self._lock:
+                return self._by_name[name]
         except KeyError as exc:
             raise KeyError(f"未知工具：{name}") from exc
-
-    def invoke_tool(self, name: str, arguments: dict | None = None) -> Any:
-        return self.get_tool(name).invoke(arguments or {})
-
-    @staticmethod
-    def _index_by_name(
-        registrations: list[RegisteredTool],
-    ) -> dict[str, RegisteredTool]:
-        indexed = {}
-        for registration in registrations:
-            if registration.name in indexed:
-                raise ValueError(f"工具名称不能重复：{registration.name}")
-            indexed[registration.name] = registration
-        return indexed
 
 def create_tool_registry(
     providers: list[ToolProvider] | None = None,

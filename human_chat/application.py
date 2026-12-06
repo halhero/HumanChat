@@ -499,6 +499,7 @@ def open_human_chat_application(
             memory_service=memory.service,
             memory_retriever=memory.retriever,
             tool_search=ToolSearch(tool_registry, embeddings),
+            tool_registry=tool_registry,
             character=character,
             context_builder=MemoryContextBuilder(memory.retriever, memory_llm, settings),
         )

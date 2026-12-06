@@ -59,7 +59,10 @@ class ToolDiscovery(AgentMiddleware):
         return handler(request.override(tool=self.registry.get_tool(name)))
 
 
-class ExecutorReview(HumanInTheLoopMiddleware):
+class ExecutorReview(AgentMiddleware):
+    def __init__(self, registry):
+        self._registry = registry
+
     def after_model(self, state, runtime):
         messages = state["messages"]
         index = next((i for i in range(len(messages)-1, -1, -1) if isinstance(messages[i], AIMessage)), None)
@@ -67,15 +70,28 @@ class ExecutorReview(HumanInTheLoopMiddleware):
             return None
         reply = messages[index]
         completed = {m.tool_call_id for m in messages[index + 1:] if isinstance(m, ToolMessage)}
-        visible = {"ask_user", *state["loaded_tool_names"]}
-        pending = [c for c in reply.tool_calls
-                   if c["id"] not in completed and c["name"] in visible and c["name"] in self.interrupt_on]
+        visible = set(state["loaded_tool_names"])
+        policies = {}
+        pending = []
+        for call in reply.tool_calls:
+            if call["id"] in completed:
+                continue
+            name = call["name"]
+            if name == "ask_user":
+                decisions = ["respond", "reject"]
+            elif name in visible and self._registry.get_registration(name).policy.requires_confirmation:
+                decisions = ["approve", "reject"]
+            else:
+                continue
+            policies[name] = {"allowed_decisions": decisions}
+            pending.append(call)
         if not pending:
             return None
         # approve/reject/respond never edit the call. Only return the new tool results,
         # keeping the original AI message (including non-reviewed calls) intact.
         view = reply.model_copy(update={"tool_calls": pending})
-        update = super().after_model({**state, "messages": [view]}, runtime)
+        review = HumanInTheLoopMiddleware(interrupt_on=policies)
+        update = review.after_model({**state, "messages": [view]}, runtime)
         return {"messages": update["messages"][1:]}
 
 

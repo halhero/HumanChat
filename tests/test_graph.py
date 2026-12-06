@@ -129,6 +129,7 @@ def _build_test_graph(
     selector = AssessmentModel(ContextAssessment(task="讲解", memories=[Applicability(id=f"{item.id}@1",
         purpose="guidance", decision="needed", reason="适用")]))
     retriever = memory_retriever or MemoryRetriever(search)
+    registry = registry or ToolRegistry()
     return graph_module.build_graph(
         active_settings,
         memory_service=service,
@@ -138,7 +139,8 @@ def _build_test_graph(
             selector,
             active_settings,
         ),
-        tool_search=ToolSearch(registry or ToolRegistry([]), embeddings or SimpleNamespace(embed_documents=lambda texts: [[1.0]] * len(texts))),
+        tool_registry=registry,
+        tool_search=ToolSearch(registry, embeddings or SimpleNamespace(embed_documents=lambda texts: [[1.0]] * len(texts))),
         character=character or Character(id="fixture", name="Fixture", system_prompt="Test.", reply_language="zh"),
     )
 

@@ -39,25 +39,18 @@ def test_registry_loads_provider_once_and_indexes_tools():
 
     assert provider.load_count == 1
     assert registry.get_tool("demo_tool") is demo_tool
-    assert registry.invoke_tool("demo_tool", {"value": "ok"}) == "ok"
+    assert registry.get_tool("demo_tool").invoke({"value": "ok"}) == "ok"
+    assert registry.get_registration("demo_tool").source == "test"
 
 
-def test_metadata_is_derived_from_langchain_tool():
-    registry = create_tool_registry([CountingProvider()])
-
-    metadata = registry.describe_tools()[0]
-
-    assert metadata.name == demo_tool.name
-    assert metadata.description == demo_tool.description
-    assert metadata.source == "test"
-    assert metadata.read_only
-
-
-def test_registry_rejects_duplicate_tool_names():
+def test_registry_keeps_first_duplicate_without_discarding_other_tools():
     registration = RegisteredTool(tool=demo_tool, source="test")
 
-    with pytest.raises(ValueError, match="工具名称不能重复"):
-        ToolRegistry([registration, registration])
+    registry = ToolRegistry([registration])
+    other = RegisteredTool(demo_tool.model_copy(update={"name": "other"}), "other")
+    assert registry.register_many([RegisteredTool(demo_tool, "later"), other]) == 1
+    assert registry.get_registration("demo_tool") is registration
+    assert registry.registrations_since(1) == registry.registrations_since(1) == (other,)
 
 
 def test_mcp_bridge_creates_and_closes_loop_in_its_own_thread(monkeypatch):
