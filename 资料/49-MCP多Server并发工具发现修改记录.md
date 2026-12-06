@@ -90,11 +90,7 @@ MCP API 转换成同步结果。`future.result()` 的职责是正确的：
 改为：
 
 ```python
-discoveries = self._bridge.run(
-    self._discover_enabled_servers(enabled_servers),
-    timeout=self._discovery_batch_timeout(enabled_servers),
-    operation="MCP Server 批量工具发现",
-)
+# 此处原为阻塞启动的整批发现调用，已由资料 108 的后台逐服务发布取代。
 ```
 
 此时主线程仍然会在 `future.result()` 处等待，但后台 event loop 已经获得整个 Server

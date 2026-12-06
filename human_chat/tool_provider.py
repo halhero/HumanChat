@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 from threading import Lock
-from typing import Any, Protocol
+from typing import Any
 
 from human_chat.logging_config import get_logger
 from human_chat.tools import get_project_tools
@@ -28,11 +28,6 @@ class RegisteredTool:
     @property
     def description(self) -> str:
         return self.tool.description
-
-
-class ToolProvider(Protocol):
-    def load_tools(self) -> list[RegisteredTool]:
-        """Load tool registrations supplied by this provider."""
 
 
 class LocalProjectToolProvider:
@@ -84,13 +79,6 @@ class ToolRegistry:
                 logger.warning("Skipping tool %r from %s: %s", name, entry.source, reason)
         return added
 
-    @classmethod
-    def from_providers(cls, providers: list[ToolProvider]) -> "ToolRegistry":
-        registrations = []
-        for provider in providers:
-            registrations.extend(provider.load_tools())
-        return cls(registrations)
-
     def registrations(self) -> tuple[RegisteredTool, ...]:
         return self.registrations_since(0)
 
@@ -111,10 +99,3 @@ class ToolRegistry:
                 return self._by_name[name]
         except KeyError as exc:
             raise KeyError(f"未知工具：{name}") from exc
-
-def create_tool_registry(
-    providers: list[ToolProvider] | None = None,
-) -> ToolRegistry:
-    return ToolRegistry.from_providers(
-        providers or [LocalProjectToolProvider()]
-    )

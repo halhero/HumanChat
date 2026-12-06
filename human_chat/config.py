@@ -77,7 +77,6 @@ class Settings(BaseModel):
     checkpoint_backend: str = "sqlite"
     checkpoint_allow_memory_fallback: bool = False
     mcp_enabled: bool = False
-    mcp_fail_fast: bool = False
     api_host: str = "127.0.0.1"
     api_port: int = Field(default=8000, ge=1, le=65535)
     api_cors_origins: list[str] = Field(
@@ -159,7 +158,6 @@ _ENV_OVERRIDES = (
         _parse_bool,
     ),
     ("mcp_enabled", "HUMANCHAT_MCP_ENABLED", _parse_bool),
-    ("mcp_fail_fast", "HUMANCHAT_MCP_FAIL_FAST", _parse_bool),
     ("api_host", "HUMANCHAT_API_HOST", str),
     ("api_port", "HUMANCHAT_API_PORT", int),
     (

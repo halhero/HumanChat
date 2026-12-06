@@ -91,7 +91,7 @@ CLI
 ```text
 Settings
   |
-  | mcp_enabled / mcp_config_path / mcp_fail_fast
+  | mcp_enabled / mcp_config_path
   v
 MCP 配置文件
   |
@@ -142,7 +142,6 @@ McpAsyncBridge
 ```env
 HUMANCHAT_MCP_ENABLED="false"
 HUMANCHAT_MCP_CONFIG_PATH="config/mcp_servers.json"
-HUMANCHAT_MCP_FAIL_FAST="false"
 ```
 
 默认关闭的原因不是 MCP 不重要，而是 MCP Server 属于外部依赖：
@@ -256,11 +255,8 @@ await client.get_tools()  # 同时加载所有 Server
 2. 一个 Server 故障时，可以保留其他健康 Server 的工具。
 3. `source` 可以准确记录为 `mcp:<server_name>`。
 4. 每个 Server 可以使用不同的过滤规则、超时和 ToolPolicy。
-5. 配置中的 fail-fast 行为可以在 Server 粒度实现。
 
-`HUMANCHAT_MCP_FAIL_FAST=false` 时，单个 Server 失败只记录错误并继续启动核心聊天；设为
-`true` 时，任何启用的 MCP Server 加载失败都会中止 Runtime 创建，适合要求工具必须
-可用的生产部署。
+更新：早期的启动失败开关已移除，当前每个服务独立在后台发布，详见资料 108。
 
 ### 6. 工具名称必须带 Server 前缀
 
@@ -552,7 +548,6 @@ Graph 能识别 requires_confirmation 策略
 ```text
 mcp_enabled
 mcp_config_path
-mcp_fail_fast
 ```
 
 对应环境变量已经加入 `.env.example`。默认值仍为关闭，因此没有本地 MCP 配置的用户不会

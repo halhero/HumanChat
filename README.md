@@ -377,10 +377,10 @@ Copy-Item config/mcp_servers.example.json config/mcp_servers.json
 ```env
 HUMANCHAT_MCP_ENABLED="true"
 HUMANCHAT_MCP_CONFIG_PATH="config/mcp_servers.json"
-HUMANCHAT_MCP_FAIL_FAST="false"
 ```
 
-Enabled MCP servers are discovered concurrently. Tool names are prefixed with the server
+Local tools are ready first. Enabled MCP servers publish into the same running registry
+as each finishes; a failed connection is retried once after ten seconds. Tool names are prefixed with the server
 name, sensitive arguments are redacted for review, and tools marked as potentially writable
 must be explicitly approved before LangGraph executes them.
 
