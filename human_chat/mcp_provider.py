@@ -14,6 +14,7 @@ import threading
 from collections import Counter
 from collections.abc import Awaitable
 from concurrent.futures import TimeoutError as FutureTimeoutError
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -78,6 +79,25 @@ class McpAsyncBridge:
             raise RuntimeError("MCP 异步桥接器已经关闭。")
         return asyncio.run_coroutine_threadsafe(coroutine, self._loop)
 
+    @contextmanager
+    def background(self, coroutine):
+        """Start without waiting; on exit wait for the actual loop task, not its cancelled proxy."""
+        async def start():
+            return asyncio.create_task(coroutine)
+
+        async def cancel_and_join(task):
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+        started = self.submit(start())
+        try:
+            yield
+        finally:
+            self.submit(cancel_and_join(started.result())).result()
+
     def run(
         self,
         awaitable: Awaitable[Any],
@@ -118,9 +138,7 @@ class McpAsyncBridge:
             return
         self._closed = True
         self._loop.call_soon_threadsafe(self._loop.stop)
-        self._thread.join(timeout=5)
-        if self._thread.is_alive():
-            logger.warning("MCP event loop thread did not stop within 5 seconds")
+        self._thread.join()
 
     def _run_event_loop(self) -> None:
         """后台线程入口，并在停止时完整回收 asyncio 资源。"""
@@ -167,11 +185,14 @@ class McpToolProvider:
             return
 
         semaphore = asyncio.Semaphore(self._configuration.max_concurrent_server_discoveries)
-        async with asyncio.TaskGroup() as group:
-            for name, server in self._configuration.servers.items():
-                if server.enabled:
-                    group.create_task(self._publish_server(name, server, registry, semaphore, client_class),
-                                      name=f"mcp-discovery:{name}")
+        tasks = [
+            asyncio.create_task(self._publish_server(name, server, registry, semaphore, client_class),
+                                name=f"mcp-discovery:{name}")
+            for name, server in self._configuration.servers.items() if server.enabled
+        ]
+        for task, result in zip(tasks, await asyncio.gather(*tasks, return_exceptions=True)):
+            if isinstance(result, Exception):
+                logger.error("Unhandled discovery failure in %s", task.get_name(), exc_info=result)
 
     async def _publish_server(self, name, server, registry, semaphore, client_class):
         try:

@@ -195,6 +195,58 @@ def test_mcp_bridge_reports_event_loop_startup_failure(monkeypatch):
     assert isinstance(failure.value.__cause__, OSError)
 
 
+def test_registry_exit_waits_for_discovery_cleanup_and_cancels_retry_and_queue(monkeypatch, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from human_chat.config import Settings
+    from human_chat import tool_resources
+
+    active, retrying, cleaning, release, cleaned = (threading.Event() for _ in range(5))
+    attempts = []
+    async def discover(self, name, connection, client):
+        attempts.append(name)
+        if name == "retry":
+            raise ConnectionError("offline")
+        assert name == "active"
+        active.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cleaning.set()
+            await asyncio.to_thread(release.wait)
+            cleaned.set()
+
+    async def retry_delay(seconds):
+        assert seconds == 10
+        retrying.set()
+        await asyncio.Future()
+
+    server = McpServerConfig(connection={"transport": "stdio", "command": "unused", "args": []})
+    config = McpConfig(servers=dict.fromkeys(("retry", "active", "queued"), server),
+                       max_concurrent_server_discoveries=1)
+    monkeypatch.setattr(tool_resources, "load_mcp_config", lambda path: config)
+    monkeypatch.setattr(mcp, "_load_mcp_client_class", lambda: object)
+    monkeypatch.setattr(mcp.McpToolProvider, "_discover_tools", discover)
+    monkeypatch.setattr(mcp.asyncio, "sleep", retry_delay)
+    resources = tool_resources.open_tool_registry(Settings(mcp_enabled=True, mcp_config_path=tmp_path / "unused"))
+    registry = resources.__enter__()
+    initial = registry.registrations()
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        try:
+            assert active.wait(3) and retrying.wait(3)
+        finally:
+            closing = executor.submit(resources.__exit__, None, None, None)
+            try:
+                assert cleaning.wait(3)
+                # Specifically distinguish joining the task from the old five-second thread timeout.
+                with pytest.raises(TimeoutError):
+                    closing.result(timeout=5.2)
+            finally:
+                release.set()
+        closing.result(timeout=3)
+    assert cleaned.is_set() and attempts == ["retry", "active"]
+    assert registry.registrations() == initial
+
+
 def test_local_stdio_mcp_adapter_discovers_and_invokes_real_proxy(tmp_path):
     server_code = (
         "from mcp.server.fastmcp import FastMCP\n"

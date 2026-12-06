@@ -32,10 +32,7 @@ def open_tool_registry(settings: Settings) -> Iterator[ToolRegistry]:
     try:
         provider = McpToolProvider(configuration, settings.mcp_config_path.parent, bridge,
                                    environment=settings.mcp_environment())
-        discovery = bridge.submit(provider.publish(registry))
-        try:
+        with bridge.background(provider.publish(registry)):
             yield registry
-        finally:
-            discovery.cancel()
     finally:
         bridge.close()
