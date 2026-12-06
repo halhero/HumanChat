@@ -6,19 +6,24 @@ from human_chat.logging_config import get_logger
 
 
 logger = get_logger(__name__)
+_INTERNAL_TOOLS = {
+    "ask_user": "request user input",
+    "search_tools": "search the business tool catalog",
+    "StepResultSubmission": "submit the plan step result",
+}
 
 
 @dataclass(frozen=True)
 class ToolPolicy:
-    read_only: bool
-    requires_confirmation: bool
+    read_only: bool = False
+    requires_confirmation: bool = True
 
 
 @dataclass(frozen=True)
 class RegisteredTool:
     tool: Any
     source: str
-    policy: ToolPolicy
+    policy: ToolPolicy = ToolPolicy()
 
     @property
     def name(self) -> str:
@@ -42,8 +47,8 @@ class ToolRegistry:
             name = entry.name
             if not name or not name.strip():
                 reason = "empty name"
-            elif name in {"ask_user", "search_tools"}:
-                reason = "reserved tool name"
+            elif name in _INTERNAL_TOOLS:
+                reason = f"reserved tool name: {_INTERNAL_TOOLS[name]}"
             elif not entry.description or not entry.description.strip():
                 reason = "empty description"
             else:

@@ -370,8 +370,9 @@ default; optional MCP tools use the same registration and safety policy model.
 
 To add a bundled tool, declare a top-level function in a module under
 `human_chat/local_tools/` with LangChain's `@tool` or `@tool("public_name")`.
-Set the decorated object's `metadata["humanchat_policy"]` with explicit
-`read_only` and `requires_confirmation` booleans. No registry list or package
+The optional `metadata["humanchat_policy"]` accepts two boolean overrides:
+`read_only` (default false) and `requires_confirmation` (default true).
+Read-only does not imply approval is waived. No registry list or package
 import needs editing. The current graph executes local tools synchronously.
 
 Enable MCP after copying the example configuration:

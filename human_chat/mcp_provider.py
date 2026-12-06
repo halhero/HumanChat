@@ -11,6 +11,7 @@ Graph 只依赖 ``ToolRegistry``，因此不会感知一个工具来自本地代
 
 import asyncio
 import threading
+from collections import Counter
 from collections.abc import Awaitable
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from pathlib import Path
@@ -227,10 +228,18 @@ class McpToolProvider:
                 logger.warning("Skipping MCP tool %r from %s: %s", tool.name, server_name, exc)
                 continue
             named.append((original, tool))
-        self._validate_tool_references(server_name, server, {name for name, _ in named})
+        counts = Counter(name for name, _ in named)
+        self._validate_tool_references(server_name, server, set(counts))
+        for original, count in counts.items():
+            if count > 1:
+                logger.warning("MCP %s: original name %r (registered name %s_%s) occurred %d times; "
+                               "skipping all because the remote calls share the same address",
+                               server_name, original, server_name, original, count)
 
         registrations = []
         for original_name, tool in named:
+            if counts[original_name] > 1:
+                continue
             if server.include_tools and original_name not in server.include_tools:
                 logger.info("Skipping %s:%s: not included", server_name, original_name)
                 continue

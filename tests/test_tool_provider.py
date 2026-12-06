@@ -2,6 +2,7 @@ import asyncio
 import sys
 import threading
 from importlib import import_module
+from types import SimpleNamespace
 
 import pytest
 from langchain_core.tools import tool
@@ -16,6 +17,7 @@ from human_chat.tool_provider import (
     RegisteredTool,
     ToolRegistry,
 )
+from human_chat.tool_search import ToolSearch
 
 
 @tool("demo_tool")
@@ -29,6 +31,84 @@ def test_local_tools_are_registered_with_their_original_read_only_policy():
     assert {t.name for t in registry.registrations()} == {
         "list_project_files", "read_project_file", "search_project_text"}
     assert all(t.policy.read_only and not t.policy.requires_confirmation for t in registry.registrations())
+
+
+def test_local_policy_omissions_and_invalid_declarations(tmp_path, monkeypatch, caplog):
+    metadata = {
+        "absent": None, "unrelated": {"label": "example"}, "empty": {"humanchat_policy": {}},
+        "readonly": {"humanchat_policy": {"read_only": True}},
+        "typo": {"humanchat_policy": {"read_only": True, "requires_confirmation": False, "typpo": True}},
+        "bad_bool": {"humanchat_policy": {"requires_confirmation": "false"}},
+        "bad_map": {"humanchat_policy": None},
+    }
+    package = tmp_path / "policy_fixture"
+    package.mkdir()
+    (package / "__init__.py").touch()
+    text = "from langchain.tools import tool\ncalls = []\n"
+    for name, fields in metadata.items():
+        text += f"@tool\ndef {name}():\n    '''Test policy.'''\n    calls.append('{name}')\n"
+        if fields is not None:
+            text += f"{name}.metadata = {fields!r}\n"
+    (package / "presets.py").write_text(text, encoding="utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(local_provider, "local_tools", import_module("policy_fixture"))
+    registry = ToolRegistry(discover_local_tools())
+    assert {t.name: t.policy for t in registry.registrations()} == {
+        "absent": ToolPolicy(False, True), "unrelated": ToolPolicy(False, True),
+        "empty": ToolPolicy(False, True), "readonly": ToolPolicy(True, True)}
+    assert RegisteredTool(demo_tool, "test").policy == ToolPolicy(False, True)
+    for name, reason in [("typo", "unknown humanchat_policy field 'typpo'"),
+                         ("bad_bool", "requires_confirmation must be a boolean"),
+                         ("bad_map", "humanchat_policy must be a mapping")]:
+        assert any(name in message and reason in message for message in caplog.messages)
+
+    from langchain_core.messages import AIMessage, ToolMessage
+    from langgraph.runtime import RunControl
+    import human_chat.application as application
+    import human_chat.graph as graph
+    from tests.test_graph import FakeChatModel, discover, stub_embeddings
+    from tests.test_memory_integration import isolated_settings
+
+    model = FakeChatModel([discover("readonly"), AIMessage(content="", tool_calls=[
+        {"id": "read", "name": "readonly", "args": {}}]), AIMessage(content="stopped")])
+    stub_embeddings(monkeypatch)
+    monkeypatch.setattr(graph, "create_chat_model", lambda settings: model)
+    # Use just this registered entry so retrieval's top-three cap is irrelevant.
+    from contextlib import nullcontext
+    monkeypatch.setattr(application, "open_tool_registry",
+                        lambda settings: nullcontext(ToolRegistry([registry.get_registration("readonly")])))
+    with application.open_human_chat_application(isolated_settings(tmp_path)) as app:
+        session = app.create_session()
+        list(app.stream_turn(session.id, "readonly", control=RunControl()))
+        assert app.get_pending_review(session.id)["action_requests"][0]["name"] == "readonly"
+        list(app.resume_turn(session.id, {"decisions": [{"type": "reject", "message": "rejected"}]},
+                             control=RunControl()))
+        assert any(isinstance(msg, ToolMessage) and msg.tool_call_id == "read" and "rejected" in msg.content
+                   for request in model.calls for msg in request)
+        assert import_module("policy_fixture.presets").calls == []
+
+
+def test_internal_names_do_not_reach_registry_or_search(caplog):
+    registry = ToolRegistry()
+    names = ["ask_user", "search_tools", "StepResultSubmission", "docs_search_tools"]
+    assert registry.register_many([RegisteredTool(demo_tool.model_copy(update={"name": n}), "test")
+                                   for n in names]) == 1
+    search = ToolSearch(registry, SimpleNamespace(embed_documents=lambda texts: [[1]] * len(texts)))
+    assert [t.name for t in registry.registrations()] == ["docs_search_tools"]
+    assert [c["name"] for c in search.search(["match"])[0].candidates] == ["docs_search_tools"]
+    for name, purpose in zip(names, ["user input", "tool catalog", "plan step result"]):
+        assert any(name in message and purpose in message for message in caplog.messages)
+
+
+def test_duplicate_remote_address_drops_whole_group(tmp_path, caplog):
+    server = McpServerConfig(connection={"transport": "stdio", "command": "unused", "args": []})
+    provider = mcp.McpToolProvider(McpConfig(servers={"archive": server}), tmp_path, None, environment={})
+    tools = [demo_tool.model_copy(update={"name": "archive_" + n}) for n in ("files", "files", "list")]
+    registry = ToolRegistry(provider._register_server_tools("archive", server, tools))
+    assert [t.name for t in registry.registrations()] == ["archive_list"]
+    assert registry.get_tool("archive_list").invoke({"value": "ok"}) == "ok"
+    assert any(all(part in m for part in ("archive", "'files'", "archive_files", "2 times", "skipping all"))
+               for m in caplog.messages)
 
 
 def test_registry_keeps_first_duplicate_without_discarding_other_tools():

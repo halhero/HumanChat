@@ -1,6 +1,7 @@
 """Discover declarations in the project's own preset package, once at startup."""
 
 import ast
+from collections.abc import Mapping
 from importlib import import_module
 from pathlib import Path
 
@@ -46,6 +47,18 @@ def _declarations(path: Path):
             decorators.difference_update(t.id for t in targets if isinstance(t, ast.Name))
 
 
+def _local_policy(tool: BaseTool) -> ToolPolicy:
+    fields = (tool.metadata or {}).get("humanchat_policy", {})
+    if not isinstance(fields, Mapping):
+        raise ValueError("humanchat_policy must be a mapping")
+    for key, value in fields.items():
+        if key not in {"read_only", "requires_confirmation"}:
+            raise ValueError(f"unknown humanchat_policy field {key!r}")
+        if not isinstance(value, bool):
+            raise ValueError(f"humanchat_policy.{key} must be a boolean")
+    return ToolPolicy(**fields)
+
+
 def discover_local_tools() -> list[RegisteredTool]:
     entries = []
     for path in sorted(Path(local_tools.__file__).parent.glob("*.py")):
@@ -64,13 +77,10 @@ def discover_local_tools() -> list[RegisteredTool]:
             if not isinstance(tool, BaseTool):
                 logger.warning("Skipping %s:%s: declaration did not produce a LangChain tool", path, name)
                 continue
-            policy = (tool.metadata or {}).get("humanchat_policy")
-            if not isinstance(policy, dict) or not all(
-                isinstance(policy.get(field), bool) for field in ("read_only", "requires_confirmation")
-            ):
-                logger.warning("Skipping %s:%s: expected explicit boolean read_only and requires_confirmation", path, name)
+            try:
+                policy = _local_policy(tool)
+            except ValueError as exc:
+                logger.warning("Skipping tool %r in %s: %s", tool.name, path, exc)
                 continue
-            entries.append(RegisteredTool(tool, "local_project", ToolPolicy(
-                read_only=policy["read_only"], requires_confirmation=policy["requires_confirmation"],
-            )))
+            entries.append(RegisteredTool(tool, "local_project", policy))
     return entries
