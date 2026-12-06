@@ -26,12 +26,19 @@ export function ReviewDialog({
   onDecision,
 }: ReviewDialogProps) {
   const [message, setMessage] = useState("");
+  const [restoringBatch] = useState(() => review.kind === "tool" &&
+    review.items.some(item => item.availability && item.availability !== "ready"));
   const normalizedMessage = message.trim();
 
   useEffect(() => setMessage(""), [review]);
 
   if (review.kind === "tool") {
-    if (assistantMode && turnId) return <ItemSequence key={turnId + review.items[0].id}
+    if (review.items.some(it => it.availability === "unknown")) return <DialogFrame
+      icon={<ShieldAlert size={20}/>} title={review.title} description="旧审批未记录原工具来源，暂不能恢复执行。">
+      {review.items.map(it => <div className="review-item" key={it.id}><strong>{it.title}</strong>
+        <pre>{JSON.stringify(it.details, null, 2)}</pre></div>)}
+    </DialogFrame>;
+    if ((assistantMode || restoringBatch) && turnId) return <ItemSequence key={turnId + review.items[0].id}
       review={review} turnId={turnId} submitting={submitting} listeningAllowed={listeningAllowed}
       onDecision={onDecision}/>;
     return (
@@ -125,15 +132,27 @@ function ItemSequence({ review, turnId, submitting, listeningAllowed, onDecision
   onDecision: (decision: ReviewDecision) => void;
 }) {
   const [choices, setChoices] = useState<ToolItemDecision[]>([]);
-  const item = review.items[choices.length];
+  const settled = review.items.flatMap(it => {
+    const choice = choices.find(c => c.id === it.id);
+    return choice ? [choice] : it.availability === "unavailable" ? [{ id: it.id, decision: "unavailable" as const }] : [];
+  });
+  const item = review.items.find(it => !settled.some(c => c.id === it.id));
+  const sent = useRef(false);
+  useEffect(() => {
+    if (!item && !sent.current && !submitting) {
+      sent.current = true;
+      onDecision({ items: settled });
+    }
+  }, [item, submitting, settled, onDecision]);
   return <DialogFrame icon={<ShieldAlert size={20}/>} title={review.title}
-    description={`第 ${choices.length + 1} / ${review.items.length} 项`}>
-    <CurrentTool key={item.id} item={item} turnId={turnId} submitting={submitting}
-      listen={listeningAllowed && !submitting} choose={decision => {
-        const next = [...choices, { id: item.id, decision }];
-        if (next.length === review.items.length) onDecision({ items: next });
-        else setChoices(next);
-      }}/>
+    description={item ? `第 ${review.items.indexOf(item) + 1} / ${review.items.length} 项` : "本批审核已齐全"}>
+    {review.items.filter(it => it.availability === "unavailable").map(it =>
+      <p key={it.id}>{it.title}：工具不可用，未执行。</p>)}
+    {item ? <CurrentTool key={item.id} item={item} turnId={turnId} submitting={submitting}
+      listen={listeningAllowed && !submitting} choose={decision => setChoices([...choices, { id: item.id, decision }])}/>
+      : sent.current && !submitting
+        ? <button type="button" onClick={() => onDecision({ items: settled })}>重新提交整批决定</button>
+        : <p role="status">正在提交整批决定</p>}
   </DialogFrame>;
 }
 
@@ -146,7 +165,7 @@ function CurrentTool({ item, turnId, submitting, listen, choose }: {
   // A failed HTTP submission leaves this same item visible for a manual decision.
   useEffect(() => { if (!submitting) decided.current = false; }, [submitting]);
   const decide = (decision: "approve" | "reject") => {
-    if (decided.current || submitting) return;
+    if (decided.current || submitting || (decision === "approve" && item.availability === "recovering")) return;
     decided.current = true;
     choose(decision);
   };
@@ -155,10 +174,11 @@ function CurrentTool({ item, turnId, submitting, listen, choose }: {
   return <>
     <div className="review-item"><strong>{item.title}</strong>
       <p>{item.description}</p>{item.details && <pre>{JSON.stringify(item.details, null, 2)}</pre>}</div>
+    {item.availability === "recovering" && <p role="status">正在恢复原工具，可先拒绝。</p>}
     {feedback && <p role="status">{feedback}</p>}
     <div className="review-dialog__actions">
       <button className="secondary-button" disabled={submitting} onClick={() => decide("reject")}><X size={17}/>拒绝</button>
-      <button className="primary-button" disabled={submitting} onClick={() => decide("approve")}><Check size={17}/>同意</button>
+      <button className="primary-button" disabled={submitting || item.availability === "recovering"} onClick={() => decide("approve")}><Check size={17}/>同意</button>
     </div>
   </>;
 }

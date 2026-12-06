@@ -59,6 +59,7 @@ class ConversationEvent:
 class PendingReview:
     kind: Literal["tool", "user_input"]
     public_payload: dict[str, Any]
+    sources: dict[str, str | None] = field(default_factory=dict)
 
 
 @dataclass

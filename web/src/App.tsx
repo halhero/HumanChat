@@ -187,6 +187,27 @@ function Workspace({ snapshot, onSaved }: {snapshot: SettingsSnapshot | null; on
     return () => controller.abort();
   }, [activeSessionId]);
 
+  const recoveringReview = review?.kind === "tool" && review.items.some(item => item.availability === "recovering");
+  useEffect(() => {
+    if (!recoveringReview || !currentTurnId || busy) return;
+    const controller = new AbortController();
+    let timer: number;
+    const refresh = async () => {
+      try {
+        const turn = await getTurn(currentTurnId, controller.signal);
+        if (controller.signal.aborted || turn.status !== "awaiting_review" || !turn.review) return;
+        setReview(turn.review);
+        if (turn.review.kind === "tool" && turn.review.items.some(it => it.availability === "recovering")) {
+          timer = window.setTimeout(refresh, 750);
+        }
+      } catch (reason) {
+        if (!controller.signal.aborted) setError(errorMessage(reason));
+      }
+    };
+    timer = window.setTimeout(refresh, 750);
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [recoveringReview, currentTurnId, activeSessionId, busy]);
+
   useEffect(
     () => () => {
       streamControllerRef.current?.abort();
@@ -483,6 +504,7 @@ function Workspace({ snapshot, onSaved }: {snapshot: SettingsSnapshot | null; on
 
       {review && (
         <ReviewDialog
+          key={currentTurnId + ":" + (review.kind === "tool" ? review.items[0].id : review.kind)}
           assistantMode={mode === "assistant"}
           turnId={currentTurnId}
           listeningAllowed={listeningAllowed}

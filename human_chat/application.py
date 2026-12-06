@@ -33,7 +33,6 @@ from human_chat.session_models import SessionRecord, now_local
 from human_chat.session_repository import SessionRepository
 from human_chat.storage import create_session_repository
 from human_chat.tool_provider import ToolRegistry
-from human_chat.tool_review import ToolReviewRequest, create_tool_review_request
 from human_chat.tool_resources import open_tool_registry
 from human_chat.voice import (
     SpeechRecognitionError,
@@ -297,10 +296,8 @@ class HumanChatApplication:
                 return {**pending.value, "interrupt_id": pending.id}
         return None
 
-    def create_tool_review(self, action_requests: list) -> ToolReviewRequest:
-        """Build the public-safe metadata for ordinary tool review requests."""
-
-        return create_tool_review_request(action_requests, self._tool_registry)
+    def tool_availability(self, name: str, source: str) -> str:
+        return self._tool_registry.availability(name, source)
 
     @cached_property
     def _review_intent_model(self):

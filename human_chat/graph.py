@@ -138,7 +138,7 @@ def build_graph(
         tools=base_tools,
         middleware=[
             ToolDiscovery(tool_registry, settings),
-            ExecutorReview(tool_registry),
+            ExecutorReview(),
             ToolCallLimitMiddleware(
                 # The child graph is scoped to one invocation; its thread counter
                 # survives approval, unlike the framework's untracked run counter.
@@ -154,7 +154,7 @@ def build_graph(
         response_format=StepResultSubmission,
         middleware=[
             ToolDiscovery(tool_registry, settings),
-            ExecutorReview(tool_registry),
+            ExecutorReview(),
             StepToolLimit(
                 thread_limit=settings.plan_step_tool_call_limit,
                 exit_behavior="error",

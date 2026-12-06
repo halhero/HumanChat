@@ -86,7 +86,7 @@ class ReviewDecisionRequest(BaseModel):
 class ReviewItemDecision(BaseModel):
     model_config = ConfigDict(extra="forbid")
     id: str = Field(min_length=1)
-    decision: Literal["approve", "reject"]
+    decision: Literal["approve", "reject", "unavailable"]
 
 
 class ItemizedReviewRequest(BaseModel):

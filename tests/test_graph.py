@@ -891,18 +891,21 @@ def test_review_decisions_map_to_their_own_resume_protocol():
     user_input = PendingReview(kind="user_input", public_payload={})
     with pytest.raises(ReviewDecisionError):
         ConversationService._resume_value(user_input, ItemizedReviewRequest(
-            items=[{"id": "first", "decision": "approve"}]))
+            items=[{"id": "first", "decision": "approve"}]), {})
     assert ConversationService._resume_value(
         tool_review,
         ReviewDecisionRequest(decision="approve"),
+        {"first": "ready", "second": "ready"},
     ) == {"decisions": [{"type": "approve"}, {"type": "approve"}]}
     assert ConversationService._resume_value(
         user_input,
         ReviewDecisionRequest(decision="respond", message="补充内容"),
+        {},
     ) == {"decisions": [{"type": "respond", "message": "补充内容"}]}
     assert ConversationService._resume_value(
         user_input,
         ReviewDecisionRequest(decision="stop"),
+        {},
     ) == {
         "decisions": [{
             "type": "reject",
@@ -913,6 +916,7 @@ def test_review_decisions_map_to_their_own_resume_protocol():
         ConversationService._resume_value(
             tool_review,
             ReviewDecisionRequest(decision="respond", message="不适用"),
+            {},
         )
 
 

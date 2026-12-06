@@ -21,6 +21,7 @@ export interface ReviewItem {
   title: string;
   description?: string;
   details?: Record<string, unknown>;
+  availability?: "ready" | "recovering" | "unavailable" | "unknown";
 }
 
 export interface ToolReviewRequest {
@@ -37,7 +38,7 @@ export interface UserInputReviewRequest {
 
 export type ReviewRequest = ToolReviewRequest | UserInputReviewRequest;
 
-export type ToolItemDecision = { id: string; decision: "approve" | "reject" };
+export type ToolItemDecision = { id: string; decision: "approve" | "reject" | "unavailable" };
 export type ReviewDecision = { items: ToolItemDecision[] } | {
   decision:
     | "approve"

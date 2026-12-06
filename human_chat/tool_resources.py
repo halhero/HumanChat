@@ -32,6 +32,7 @@ def open_tool_registry(settings: Settings) -> Iterator[ToolRegistry]:
     try:
         provider = McpToolProvider(configuration, settings.mcp_config_path.parent, bridge,
                                    environment=settings.mcp_environment())
+        registry.start_discovery(f"mcp:{n}" for n, server in configuration.servers.items() if server.enabled)
         with bridge.background(provider.publish(registry)):
             yield registry
     finally:

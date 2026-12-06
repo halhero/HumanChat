@@ -178,18 +178,23 @@ class McpToolProvider:
         self._environment = environment
 
     async def publish(self, registry: ToolRegistry):
+        enabled = [(name, server) for name, server in self._configuration.servers.items() if server.enabled]
         try:
             client_class = _load_mcp_client_class()
         except McpDependencyError:
             logger.exception("MCP adapter unavailable; local tools remain available")
+            for name, _ in enabled:
+                registry.finish_discovery(f"mcp:{name}")
             return
 
         semaphore = asyncio.Semaphore(self._configuration.max_concurrent_server_discoveries)
-        tasks = [
-            asyncio.create_task(self._publish_server(name, server, registry, semaphore, client_class),
-                                name=f"mcp-discovery:{name}")
-            for name, server in self._configuration.servers.items() if server.enabled
-        ]
+        async def discover(name, server):
+            try:
+                await self._publish_server(name, server, registry, semaphore, client_class)
+            finally:
+                registry.finish_discovery(f"mcp:{name}")
+
+        tasks = [asyncio.create_task(discover(n, s), name=f"mcp-discovery:{n}") for n, s in enabled]
         for task, result in zip(tasks, await asyncio.gather(*tasks, return_exceptions=True)):
             if isinstance(result, Exception):
                 logger.error("Unhandled discovery failure in %s", task.get_name(), exc_info=result)

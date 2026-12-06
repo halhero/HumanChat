@@ -1,6 +1,5 @@
 """Translate private LangGraph events into a stable browser-facing protocol."""
 
-from collections.abc import Callable
 from typing import Any
 
 from human_chat.conversation.models import (
@@ -8,7 +7,7 @@ from human_chat.conversation.models import (
     PendingReview,
     ReviewDecisionError,
 )
-from human_chat.tool_review import ToolReviewRequest
+from human_chat.tool_review import redact_tool_arguments
 
 
 def extract_interrupt_payloads(update: dict) -> list[Any]:
@@ -51,11 +50,7 @@ def progress_event(
     )
 
 
-def create_pending_review(
-    payload: Any,
-    *,
-    build_tool_review: Callable[[list], ToolReviewRequest],
-) -> PendingReview:
+def create_pending_review(payload: Any) -> PendingReview:
     if not isinstance(payload, dict):
         raise ReviewDecisionError("无法识别确认请求。")
 
@@ -74,30 +69,18 @@ def create_pending_review(
                 },
             )
 
-        request = build_tool_review(action_requests)
-        batch_id = payload.get("interrupt_id")
-        if not batch_id and any(not call.call_id for call in request.calls):
-            raise ReviewDecisionError("无法识别当前工具审批批次。")
-        return PendingReview(
-            kind="tool",
-            public_payload={
-                "kind": "tool",
-                "title": "确认外部操作",
-                "description": "此操作可能影响外部数据，请确认后继续。",
-                "items": [
-                    {
-                        "id": call.call_id or f"{batch_id}:{index}",
-                        "title": call.name,
-                        "description": (
-                            "只读外部操作"
-                            if call.read_only
-                            else "可能修改外部状态"
-                        ),
-                        "details": call.arguments,
-                    }
-                    for index, call in enumerate(request.calls)
-                ],
-            },
-        )
+        items, sources = [], {}
+        for index, action in enumerate(action_requests):
+            item_id = f"{payload['interrupt_id']}:{index}"
+            sources[item_id] = action.get("source")
+            items.append({
+                "id": item_id, "title": action["name"],
+                "description": "只读外部操作" if action.get("read_only") else "可能修改外部状态",
+                "details": redact_tool_arguments(action["args"]),
+            })
+        return PendingReview(kind="tool", sources=sources, public_payload={
+            "kind": "tool", "title": "确认外部操作",
+            "description": "此操作可能影响外部数据，请确认后继续。", "items": items,
+        })
 
     raise ReviewDecisionError("暂不支持这种确认请求。")

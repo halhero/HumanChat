@@ -2,9 +2,10 @@
 
 import json
 from dataclasses import asdict
-from typing import Annotated
+from typing import Annotated, NotRequired
 
 from langchain.agents.middleware import AgentMiddleware, AgentState, HumanInTheLoopMiddleware, ToolCallLimitMiddleware
+from langchain.agents.middleware.types import ExtendedModelResponse
 from langchain.tools import ToolRuntime, tool
 from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.types import Command
@@ -12,6 +13,7 @@ from langgraph.types import Command
 from human_chat.memory.request import check_request_budget
 from human_chat.tool_search import ToolSearch
 from human_chat.execution import StepResultSubmission
+from human_chat.tool_review import TOOL_UNAVAILABLE
 
 
 def _merge_names(previous: list[str], added: list[str]) -> list[str]:
@@ -20,6 +22,7 @@ def _merge_names(previous: list[str], added: list[str]) -> list[str]:
 
 class DiscoveryState(AgentState):
     loaded_tool_names: Annotated[list[str], _merge_names]
+    call_bindings: NotRequired[dict[str, dict]]
 
 
 def make_search_tool(search: ToolSearch):
@@ -44,25 +47,41 @@ class ToolDiscovery(AgentMiddleware):
         self.settings = settings
 
     def wrap_model_call(self, request, handler):
-        tools = [*request.tools, *(self.registry.get_tool(n) for n in request.state["loaded_tool_names"])]
+        visible = {n: self.registry.get_registration(n) for n in request.state["loaded_tool_names"]
+                   if n in self.registry}
+        tools = [*request.tools, *(entry.tool for entry in visible.values())]
         messages = ([request.system_message] if request.system_message else []) + request.messages
         check_request_budget(messages, tools, self.settings)
-        return handler(request.override(tools=tools))
+        response = handler(request.override(tools=tools))
+        # Bind only this model response's actual calls, before quota checks or an interrupt can replay.
+        bindings = {call["id"]: {"source": entry.source, **asdict(entry.policy)}
+                    for msg in response.result if isinstance(msg, AIMessage) for call in msg.tool_calls
+                    if (entry := visible.get(call["name"])) is not None}
+        return ExtendedModelResponse(response, Command(update={"call_bindings": bindings}))
 
     def wrap_tool_call(self, request, handler):
         if request.tool is not None:  # One of the two statically registered tools.
             return handler(request)
         name = request.tool_call["name"]
-        if name not in request.state["loaded_tool_names"]:
+        binding = request.state.get("call_bindings", {}).get(request.tool_call["id"])
+        if binding is None:
             return ToolMessage(content="该业务工具未加载，请按当前动作搜索工具。", name=name,
                                tool_call_id=request.tool_call["id"], status="error")
+        if self.registry.availability(name, binding["source"]) != "ready":
+            return ToolMessage(content=TOOL_UNAVAILABLE, name=name, tool_call_id=request.tool_call["id"], status="error")
         return handler(request.override(tool=self.registry.get_tool(name)))
 
 
-class ExecutorReview(AgentMiddleware):
-    def __init__(self, registry):
-        self._registry = registry
+class _BoundToolReview(HumanInTheLoopMiddleware):
+    def _create_action_and_config(self, tool_call, config, state, runtime):
+        action, review = super()._create_action_and_config(tool_call, config, state, runtime)
+        binding = state.get("call_bindings", {}).get(tool_call["id"])
+        if binding is not None:
+            action.update(source=binding["source"], read_only=binding["read_only"])
+        return action, review
 
+
+class ExecutorReview(AgentMiddleware):
     def after_model(self, state, runtime):
         messages = state["messages"]
         index = next((i for i in range(len(messages)-1, -1, -1) if isinstance(messages[i], AIMessage)), None)
@@ -70,7 +89,7 @@ class ExecutorReview(AgentMiddleware):
             return None
         reply = messages[index]
         completed = {m.tool_call_id for m in messages[index + 1:] if isinstance(m, ToolMessage)}
-        visible = set(state["loaded_tool_names"])
+        bindings = state.get("call_bindings", {})
         policies = {}
         pending = []
         for call in reply.tool_calls:
@@ -79,7 +98,7 @@ class ExecutorReview(AgentMiddleware):
             name = call["name"]
             if name == "ask_user":
                 decisions = ["respond", "reject"]
-            elif name in visible and self._registry.get_registration(name).policy.requires_confirmation:
+            elif (binding := bindings.get(call["id"])) is not None and binding["requires_confirmation"]:
                 decisions = ["approve", "reject"]
             else:
                 continue
@@ -90,7 +109,7 @@ class ExecutorReview(AgentMiddleware):
         # approve/reject/respond never edit the call. Only return the new tool results,
         # keeping the original AI message (including non-reviewed calls) intact.
         view = reply.model_copy(update={"tool_calls": pending})
-        review = HumanInTheLoopMiddleware(interrupt_on=policies)
+        review = _BoundToolReview(interrupt_on=policies)
         update = review.after_model({**state, "messages": [view]}, runtime)
         return {"messages": update["messages"][1:]}
 

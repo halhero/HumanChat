@@ -39,6 +39,7 @@ class ToolRegistry:
         self._lock = Lock()
         self._registrations: list[RegisteredTool] = []
         self._by_name: dict[str, RegisteredTool] = {}
+        self._discovering: set[str] = set()
         self.register_many(registrations)
 
     def register_many(self, registrations) -> int:
@@ -79,6 +80,21 @@ class ToolRegistry:
     def __contains__(self, name: str) -> bool:
         with self._lock:
             return name in self._by_name
+
+    def start_discovery(self, sources) -> None:
+        with self._lock:
+            self._discovering.update(sources)
+
+    def finish_discovery(self, source: str) -> None:
+        with self._lock:
+            self._discovering.discard(source)
+
+    def availability(self, name: str, source: str) -> str:
+        with self._lock:
+            entry = self._by_name.get(name)
+            if entry is not None and entry.source == source:
+                return "ready"
+            return "recovering" if source in self._discovering else "unavailable"
 
     def get_tool(self, name: str) -> Any:
         return self.get_registration(name).tool

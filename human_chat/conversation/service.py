@@ -31,6 +31,7 @@ from human_chat.conversation.protocol import (
 )
 from human_chat.logging_config import get_logger
 from human_chat.session_models import now_local
+from human_chat.tool_review import TOOL_UNAVAILABLE
 
 if TYPE_CHECKING:
     from human_chat.api.models import ItemizedReviewRequest, ReviewDecisionRequest
@@ -94,7 +95,7 @@ class ConversationService:
             turn = self._require_turn(turn_id)
             if turn.status != TurnStatus.AWAITING_REVIEW or turn.pending_review is None:
                 raise TurnStateError("该对话当前不在等待确认。")
-            resume_value = self._resume_value(turn.pending_review, decision)
+            resume_value = self._resume_value(turn.pending_review, decision, self._availability(turn.pending_review))
             turn.status = TurnStatus.RUNNING
             turn.pending_review = None
             turn.updated_at = now_local()
@@ -105,7 +106,8 @@ class ConversationService:
             )
 
     @staticmethod
-    def _resume_value(pending_review, request: ReviewDecisionRequest | ItemizedReviewRequest) -> dict:
+    def _resume_value(pending_review, request: ReviewDecisionRequest | ItemizedReviewRequest,
+                      availability: dict[str, str]) -> dict:
         if hasattr(request, "items") and pending_review.kind != "tool":
             raise ReviewDecisionError("逐项决定只适用于工具确认。")
         if pending_review.kind == "tool":
@@ -121,10 +123,23 @@ class ConversationService:
                     raise ReviewDecisionError("工具确认只支持批准或拒绝。")
                 decisions = [request.decision] * len(ids)
                 rejection = request.message or rejection
-            return {"decisions": [
-                {"type": "approve"} if choice == "approve" else {"type": "reject", "message": rejection}
-                for choice in decisions
-            ]}
+            results = []
+            for item_id, choice in zip(ids, decisions, strict=True):
+                status = availability[item_id]
+                if status == "unknown":
+                    raise ReviewDecisionError("旧审批没有记录原工具来源，不能恢复执行。")
+                if choice == "unavailable" and status != "unavailable":
+                    raise ReviewDecisionError("该工具尚未确定为不可用。")
+                if status == "recovering" and choice == "approve":
+                    raise ReviewDecisionError("原工具正在恢复，可拒绝但暂不能同意。")
+                if status == "unavailable" and choice == "approve":
+                    raise ReviewDecisionError("原工具不可用，不能批准该调用。")
+                if choice == "unavailable":
+                    results.append({"type": "reject", "message": TOOL_UNAVAILABLE})
+                else:
+                    results.append({"type": "approve"} if choice == "approve" else
+                                   {"type": "reject", "message": rejection})
+            return {"decisions": results}
 
         if pending_review.kind == "user_input":
             decision = request.decision
@@ -163,11 +178,12 @@ class ConversationService:
                 raise TurnStateError("该审核请求已经结束。")
         return decision
 
-    def _create_pending_review(self, payload):
-        return create_pending_review(
-            payload,
-            build_tool_review=self._application.create_tool_review,
-        )
+    def _availability(self, review):
+        result = {}
+        for item in review.public_payload.get("items", []):
+            source = review.sources[item["id"]]
+            result[item["id"]] = self._application.tool_availability(item["title"], source) if source else "unknown"
+        return result
 
     async def cancel_turn(self, turn_id: str) -> TurnStatus:
         async with self._lock:
@@ -208,17 +224,18 @@ class ConversationService:
             turn = self._require_turn(turn_id)
             return self._snapshot(turn)
 
-    @staticmethod
-    def _snapshot(turn: ConversationTurn) -> TurnSnapshot:
+    def _snapshot(self, turn: ConversationTurn) -> TurnSnapshot:
+        review = turn.pending_review
+        payload = review.public_payload if review else None
+        if review and review.kind == "tool":
+            availability = self._availability(review)
+            payload = {**payload, "items": [{**item, "availability": availability[item["id"]]}
+                                            for item in payload["items"]]}
         return TurnSnapshot(
             id=turn.id,
             session_id=turn.session_id,
             status=turn.status,
-            review=(
-                turn.pending_review.public_payload
-                if turn.pending_review is not None
-                else None
-            ),
+            review=payload,
         )
 
     async def _recover_session_review(self, session_id: str) -> None:
@@ -235,7 +252,7 @@ class ConversationService:
             id=uuid4().hex,
             session_id=session_id,
             status=TurnStatus.AWAITING_REVIEW,
-            pending_review=self._create_pending_review(payload),
+            pending_review=create_pending_review(payload),
         )
         self._remember_turn(turn)
         self._active_sessions[session_id] = turn.id
@@ -399,7 +416,7 @@ class ConversationService:
                 continue
             payloads = extract_interrupt_payloads(data)
             if payloads:
-                review = self._create_pending_review(payloads[0])
+                review = create_pending_review(payloads[0])
                 continue
             for node_name, update in data.items():
                 if not isinstance(update, dict):
