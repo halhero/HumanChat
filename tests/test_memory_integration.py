@@ -9,7 +9,7 @@ import human_chat.graph as graph_module
 from human_chat.api.app import create_api
 from human_chat.config import Settings
 from human_chat.tool_provider import RegisteredTool, ToolPolicy, ToolRegistry
-from tests.test_graph import FakeChatModel
+from tests.test_graph import FakeChatModel, discover, stub_embeddings
 
 
 def isolated_settings(tmp_path):
@@ -27,9 +27,10 @@ def test_http_tool_review_restart_preserves_tool_only_contract(monkeypatch, tmp_
         calls.append(value)
         return "done"
 
-    registry = ToolRegistry([RegisteredTool(protected_action, "isolated", ToolPolicy(requires_confirmation=True))])
+    registry = ToolRegistry([RegisteredTool(protected_action, "isolated", ToolPolicy(read_only=True, requires_confirmation=True))])
     monkeypatch.setattr(application_module, "open_tool_registry", lambda settings: nullcontext(registry))
-    model = FakeChatModel([AIMessage(content="", tool_calls=[{"name": "protected_action", "args": {"value": "synthetic"},
+    stub_embeddings(monkeypatch)
+    model = FakeChatModel([discover("执行验证操作"), AIMessage(content="", tool_calls=[{"name": "protected_action", "args": {"value": "synthetic"},
         "id": "protected-call", "type": "tool_call"}]), AIMessage(content="已完成")])
     monkeypatch.setattr(graph_module, "create_chat_model", lambda settings: model)
     settings = isolated_settings(tmp_path)

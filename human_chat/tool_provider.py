@@ -3,7 +3,6 @@ from threading import Lock
 from typing import Any
 
 from human_chat.logging_config import get_logger
-from human_chat.tools import get_project_tools
 
 
 logger = get_logger(__name__)
@@ -11,15 +10,15 @@ logger = get_logger(__name__)
 
 @dataclass(frozen=True)
 class ToolPolicy:
-    read_only: bool = True
-    requires_confirmation: bool = False
+    read_only: bool
+    requires_confirmation: bool
 
 
 @dataclass(frozen=True)
 class RegisteredTool:
     tool: Any
     source: str
-    policy: ToolPolicy = ToolPolicy()
+    policy: ToolPolicy
 
     @property
     def name(self) -> str:
@@ -30,27 +29,6 @@ class RegisteredTool:
         return self.tool.description
 
 
-class LocalProjectToolProvider:
-    source = "local_project"
-
-    def load_tools(self) -> list[RegisteredTool]:
-        tools = {tool.name: tool for tool in get_project_tools()}
-        return [
-            RegisteredTool(
-                tool=tools["list_project_files"],
-                source=self.source,
-            ),
-            RegisteredTool(
-                tool=tools["read_project_file"],
-                source=self.source,
-            ),
-            RegisteredTool(
-                tool=tools["search_project_text"],
-                source=self.source,
-            ),
-        ]
-
-
 class ToolRegistry:
     def __init__(self, registrations=()):
         self._lock = Lock()
@@ -59,25 +37,32 @@ class ToolRegistry:
         self.register_many(registrations)
 
     def register_many(self, registrations) -> int:
-        added = 0
+        valid = []
+        for entry in registrations:
+            name = entry.name
+            if not name or not name.strip():
+                reason = "empty name"
+            elif name in {"ask_user", "search_tools"}:
+                reason = "reserved tool name"
+            elif not entry.description or not entry.description.strip():
+                reason = "empty description"
+            else:
+                valid.append(entry)
+                continue
+            logger.warning("Skipping tool %r from %s: %s", name, entry.source, reason)
+
+        duplicates = []
         with self._lock:
-            for entry in registrations:
+            for entry in valid:
                 name = entry.name
-                if not name or not name.strip():
-                    reason = "empty name"
-                elif name in {"ask_user", "search_tools"}:
-                    reason = "reserved tool name"
-                elif name in self._by_name:
-                    reason = f"name already registered by {self._by_name[name].source}"
-                elif not entry.description or not entry.description.strip():
-                    reason = "empty description"
+                if name in self._by_name:
+                    duplicates.append((name, entry.source, self._by_name[name].source))
                 else:
                     self._by_name[name] = entry
                     self._registrations.append(entry)
-                    added += 1
-                    continue
-                logger.warning("Skipping tool %r from %s: %s", name, entry.source, reason)
-        return added
+        for name, source, winner in duplicates:
+            logger.warning("Skipping tool %r from %s: already registered by %s", name, source, winner)
+        return len(valid) - len(duplicates)
 
     def registrations(self) -> tuple[RegisteredTool, ...]:
         return self.registrations_since(0)

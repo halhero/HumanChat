@@ -87,9 +87,8 @@ class McpAsyncBridge:
         """在线程事件循环中执行 awaitable，并同步等待结果。
 
         参数：
-            awaitable: 要提交到 MCP 后台事件循环的异步任务，例如工具发现或调用。
-            timeout: 当前任务最多允许执行的秒数。调用者分别传入 Server 的启动
-                超时或工具调用超时字段。
+            awaitable: 要提交到 MCP 后台事件循环的业务工具调用。
+            timeout: 当前 Server 配置的单次工具调用超时。后台发现不在这里等待。
             operation: 面向日志和异常的操作名称，只用于说明“哪个操作超时”，
                 不参与 MCP 请求。
 
@@ -266,7 +265,7 @@ class McpToolProvider:
 
         client = client_class(
             {server_name: connection},
-            # 前缀从注册层根治不同 Server 返回同名工具的问题。
+            # 先使用服务前缀区分工具。最终名仍可能冲突，由共享目录裁决。
             tool_name_prefix=True,
             # Server 返回的业务错误作为 ToolMessage 交还给模型处理，不让一次远程
             # 工具失败直接终止整轮 Graph。

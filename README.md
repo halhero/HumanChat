@@ -368,6 +368,12 @@ the subsequent removal of manual management and obsolete approval compatibility.
 The Graph receives all tools from one `ToolRegistry`. Local project tools are available by
 default; optional MCP tools use the same registration and safety policy model.
 
+To add a bundled tool, declare a top-level function in a module under
+`human_chat/local_tools/` with LangChain's `@tool` or `@tool("public_name")`.
+Set the decorated object's `metadata["humanchat_policy"]` with explicit
+`read_only` and `requires_confirmation` booleans. No registry list or package
+import needs editing. The current graph executes local tools synchronously.
+
 Enable MCP after copying the example configuration:
 
 ```powershell

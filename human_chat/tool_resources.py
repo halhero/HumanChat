@@ -4,13 +4,11 @@ from contextlib import contextmanager
 from typing import Iterator
 
 from human_chat.config import Settings
+from human_chat.local_tool_provider import discover_local_tools
 from human_chat.logging_config import get_logger
 from human_chat.mcp_config import load_mcp_config
 from human_chat.mcp_provider import McpAsyncBridge, McpToolProvider
-from human_chat.tool_provider import (
-    LocalProjectToolProvider,
-    ToolRegistry,
-)
+from human_chat.tool_provider import ToolRegistry
 
 
 logger = get_logger(__name__)
@@ -19,7 +17,7 @@ logger = get_logger(__name__)
 @contextmanager
 def open_tool_registry(settings: Settings) -> Iterator[ToolRegistry]:
     """Publish local tools before scheduling any remote discovery."""
-    registry = ToolRegistry(LocalProjectToolProvider().load_tools())
+    registry = ToolRegistry(discover_local_tools())
     if not settings.mcp_enabled:
         yield registry
         return

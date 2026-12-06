@@ -1,0 +1,76 @@
+"""Discover declarations in the project's own preset package, once at startup."""
+
+import ast
+from importlib import import_module
+from pathlib import Path
+
+from langchain_core.tools import BaseTool
+
+from human_chat import local_tools
+from human_chat.logging_config import get_logger
+from human_chat.tool_provider import RegisteredTool, ToolPolicy
+
+
+logger = get_logger(__name__)
+_TOOL_MODULES = {"langchain.tools", "langchain_core.tools"}
+
+
+def _declarations(path: Path):
+    # Follow direct imports in source order: a decorator's spelling alone
+    # does not distinguish a LangChain tool from another library's decorator.
+    decorators: set[str] = set()
+    for node in ast.parse(path.read_bytes(), filename=str(path)).body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                binding = alias.asname or alias.name.split(".")[0]
+                decorators.discard(binding)
+                if (isinstance(node, ast.ImportFrom) and not node.level
+                        and node.module in _TOOL_MODULES and alias.name == "tool"):
+                    decorators.add(binding)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for decorator in node.decorator_list:
+                if isinstance(decorator, ast.Call):
+                    if (len(decorator.args) != 1 or decorator.keywords
+                            or not isinstance(decorator.args[0], ast.Constant)
+                            or not isinstance(decorator.args[0].value, str)):
+                        continue
+                    decorator = decorator.func
+                if isinstance(decorator, ast.Name) and decorator.id in decorators:
+                    yield node.name
+                    break
+            decorators.discard(node.name)
+        elif isinstance(node, ast.ClassDef):
+            decorators.discard(node.name)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            decorators.difference_update(t.id for t in targets if isinstance(t, ast.Name))
+
+
+def discover_local_tools() -> list[RegisteredTool]:
+    entries = []
+    for path in sorted(Path(local_tools.__file__).parent.glob("*.py")):
+        if path.name == "__init__.py":
+            continue
+        declarations = list(_declarations(path))
+        if not declarations:
+            continue
+        try:
+            module = import_module(f"{local_tools.__name__}.{path.stem}")
+        except ModuleNotFoundError as exc:
+            logger.warning("Skipping %s: missing dependency %s: %s", path, exc.name, exc, exc_info=True)
+            continue
+        for name in declarations:
+            tool = getattr(module, name)
+            if not isinstance(tool, BaseTool):
+                logger.warning("Skipping %s:%s: declaration did not produce a LangChain tool", path, name)
+                continue
+            policy = (tool.metadata or {}).get("humanchat_policy")
+            if not isinstance(policy, dict) or not all(
+                isinstance(policy.get(field), bool) for field in ("read_only", "requires_confirmation")
+            ):
+                logger.warning("Skipping %s:%s: expected explicit boolean read_only and requires_confirmation", path, name)
+                continue
+            entries.append(RegisteredTool(tool, "local_project", ToolPolicy(
+                read_only=policy["read_only"], requires_confirmation=policy["requires_confirmation"],
+            )))
+    return entries
