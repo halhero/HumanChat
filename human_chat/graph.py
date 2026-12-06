@@ -27,7 +27,7 @@ from human_chat.logging_config import get_logger
 from human_chat.history import select_recent_turns
 from human_chat.llm import create_chat_model
 from human_chat.memory.retrieval import MemoryRetriever
-from human_chat.memory.request import assemble_request, check_request_budget, context_references
+from human_chat.memory.request import assemble_plan_request, assemble_request, context_references
 from human_chat.memory.service import MemoryService
 from human_chat.messages import SourceMessage, message_text, new_source
 from human_chat.request_understanding import invoke_request_understanding
@@ -203,22 +203,28 @@ def build_graph(
             raise RuntimeError("Agent did not return a user-facing reply")
         return {"assistant_text": assistant_text}
 
-    def planning_call(prompt, payload, schema):
-        messages = [SystemMessage(content=prompt), HumanMessage(content=json.dumps(payload, ensure_ascii=False))]
-        check_request_budget(messages, [], settings)
+    def plan_messages(state, prompt, payload, tools):
+        messages, diagnostics = assemble_plan_request(
+            prompt, payload, state.memory_context, memory_service, tools, settings,
+        )
+        if diagnostics:
+            logger.info("Memory context diagnostics: %s", diagnostics)
+        return messages
+
+    def planning_call(state, prompt, payload, schema):
+        messages = plan_messages(state, prompt, payload, [])
         options = {"extra_body": {"enable_thinking": False}} if settings.llm_model.startswith("qwen") else {}
         model = llm.with_structured_output(schema)
         return _structured_result(model.invoke(messages, **options), schema)
 
     def create_plan(state: ChatState):
-        payload = {"resolved_request": state.resolved_request, "memory_context": state.memory_context,
-                   "max_steps": settings.plan_initial_max_steps}
-        plan = planning_call(CREATE_PLAN_PROMPT, payload, InitialPlanningResult).root
+        payload = {"resolved_request": state.resolved_request, "max_steps": settings.plan_initial_max_steps}
+        plan = planning_call(state, CREATE_PLAN_PROMPT, payload, InitialPlanningResult).root
         hits = set()
         if isinstance(plan, CapabilityQueries):
             results = tool_search.search(plan.queries)
             hits = {c["name"] for r in results for c in r.candidates}
-            plan = planning_call(CREATE_PLAN_PROMPT, {**payload, "capability_results": [asdict(r) for r in results]},
+            plan = planning_call(state, CREATE_PLAN_PROMPT, {**payload, "capability_results": [asdict(r) for r in results]},
                                  ExecutionPlan)
         if len(plan.steps) > settings.plan_initial_max_steps:
             raise ValueError(
@@ -260,21 +266,15 @@ def build_graph(
             "completed_step_records": [
                 record.model_dump() for record in state.step_history
             ],
-            "memory_context": state.memory_context,
         }
         used_ask_user = False
         try:
+            names = [name for name in step.suggested_tool_names if name in tool_registry]
+            prompt = PLAN_STEP_PROMPT + f"\n调用 ask_user 时，请用 {active_character.reply_language} 撰写问题。"
             result = plan_step_agent.invoke(
                 {
-                    "loaded_tool_names": [name for name in step.suggested_tool_names if name in tool_registry],
-                    "messages": [
-                        SystemMessage(content=PLAN_STEP_PROMPT + (
-                            f"\n调用 ask_user 时，请用 {active_character.reply_language} 撰写问题。"
-                        )),
-                        HumanMessage(
-                            content=json.dumps(payload, ensure_ascii=False)
-                        ),
-                    ]
+                    "loaded_tool_names": names,
+                    "messages": plan_messages(state, prompt, payload, [*base_tools, *(tool_registry.get_tool(n) for n in names)]),
                 },
                 config=config,
             )
@@ -328,9 +328,8 @@ def build_graph(
     def replan_or_finish(
         state: ChatState,
     ) -> Command[Literal["before_plan_step", "summarize_plan_result"]]:
-        decision = planning_call(REPLAN_PROMPT, {
+        decision = planning_call(state, REPLAN_PROMPT, {
                 "resolved_request": state.resolved_request,
-                "memory_context": state.memory_context,
                 "tool_capabilities": _tool_capabilities(tool_registry),
                 "step_history": [
                     record.model_dump() for record in state.step_history

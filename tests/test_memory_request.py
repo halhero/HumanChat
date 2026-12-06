@@ -18,6 +18,7 @@ from human_chat.memory.index_store import SqliteMemoryIndexStore
 from human_chat.memory.models import Assertion, MemoryItem, MemoryVersion
 from human_chat.memory.repository import SqliteMemoryRepository
 from human_chat.memory.request import (
+    assemble_plan_request,
     assemble_request,
     context_references,
 )
@@ -137,8 +138,25 @@ def test_request_rereads_deletion_and_counts_whole_request(tmp_path):
     assert service.apply(operation("delete", second=2, kind="delete", target=memory)).outcome == "applied"
     messages, diagnostics = assemble_request("system", [], [HumanMessage(content="代码审查")], refs, service, [], settings)
     assert memory.text not in messages[0].content and "context_changed_since_selection" in diagnostics
+    plan, diagnostics = assemble_plan_request("plan", {"resolved_request": "代码审查"}, refs, service, [], settings)
+    assert json.loads(plan[-1].content)["memory_context"] == []
+    assert "context_changed_since_selection" in diagnostics
     with pytest.raises(MemoryBudgetError):
         assemble_request("system", [], [HumanMessage(content="非常长的问题" * 3000)], {}, service, [], settings)
+
+
+def test_plan_budgets_the_canonical_body_as_a_whole_bundle():
+    item = MemoryItem(id="long", text="很长的正文。" * 3000)
+    refs = reference(item, "long@1")
+    args = ("plan", {"resolved_request": "比较"}, refs, ItemService(item), [],
+            Settings(chat_context_tokens=4000, chat_output_tokens=512))
+    messages, diagnostics = assemble_plan_request(*args)
+    assert json.loads(messages[-1].content)["memory_context"] == []
+    assert diagnostics == ["memory_bundle_omitted_for_budget"]
+
+    refs["bundles"][0]["critical"] = True
+    with pytest.raises(MemoryBudgetError, match="critical memory bundle"):
+        assemble_plan_request(*args)
 
 
 def test_request_reads_current_and_historical_versions_from_canonical_item():

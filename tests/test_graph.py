@@ -646,6 +646,13 @@ def test_capability_queries_filter_hints_and_replan_scope(monkeypatch, outcome):
     searches = json.loads(model.understanding_calls[2][-1].content)["capability_results"]
     assert [s["query"] for s in searches] == ["读取", "查找"]
     assert len(model.understanding_calls) == 4
+    # Inspect the actual planner, step and replanner inputs, not just graph state.
+    for messages in [*model.understanding_calls[1:], *model.calls[:-1]]:
+        records = json.loads(messages[-1].content)["memory_context"]
+        assert len(records) == 1
+        assert "用户希望理解修改原因" in records[0]["text"]
+        assert (records[0]["status"], records[0]["purpose"]) == ("current", "guidance")
+    assert "用户希望理解修改原因" not in json.dumps(result["memory_context"], ensure_ascii=False)
     assert [r.step.suggested_tool_names for r in result["step_history"]] == [
         ["lookup_context"], ["lookup_context"] if outcome == "continue" else []]
 
