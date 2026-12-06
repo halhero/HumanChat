@@ -48,9 +48,9 @@ def test_applicability_keeps_needed_guidance_and_excludes_unrelated_candidate():
         def has_documents(self):
             return True
 
-    result = ContextAssessment(task="代码审查", memories=[
-        Applicability(id=guidance.id, purpose="guidance", decision="needed", reason="任务范围适用"),
-        Applicability(id=unrelated.id, purpose="background", decision="exclude", reason="不同任务"),
+    result = ContextAssessment(memories=[
+        Applicability(id=guidance.id, purpose="guidance", decision="needed"),
+        Applicability(id=unrelated.id, purpose="background", decision="exclude"),
     ])
     model = AssessmentModel(result)
     question = "继续审查 Python 代码并先给出风险结论"

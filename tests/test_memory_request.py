@@ -128,8 +128,8 @@ def test_recent_history_only_visits_token_bounded_tail(monkeypatch):
 def test_request_rereads_deletion_and_counts_whole_request(tmp_path):
     service, search = create_memory(tmp_path)
     memory = remember(service, "代码审查先给风险结论")
-    model = AssessmentModel(ContextAssessment(task="审查", memories=[Applicability(id=f"{memory.id}@1",
-        purpose="guidance", decision="needed", reason="适用")]))
+    model = AssessmentModel(ContextAssessment(memories=[Applicability(id=f"{memory.id}@1",
+        purpose="guidance", decision="needed")]))
     refs = context_references(MemoryContextBuilder(MemoryRetriever(search), model, Settings()).build("代码审查", []))
     settings = Settings(chat_context_tokens=4000, chat_output_tokens=512)
     messages, _ = assemble_request("system", [], [HumanMessage(content="代码审查")], refs, service, [], settings)
@@ -269,8 +269,8 @@ def test_request_discards_changed_or_unusable_selected_versions(
 def test_selected_memory_reaches_real_graph_model_input(monkeypatch, tmp_path):
     service, search = create_memory(tmp_path)
     item = remember(service, "代码审查先给风险结论")
-    selector = AssessmentModel(ContextAssessment(task="审查", memories=[Applicability(id=f"{item.id}@1",
-        purpose="guidance", decision="needed", reason="适用")]))
+    selector = AssessmentModel(ContextAssessment(memories=[Applicability(id=f"{item.id}@1",
+        purpose="guidance", decision="needed")]))
     model = FakeChatModel([AIMessage(content="风险结论")])
     monkeypatch.setattr(graph_module, "create_chat_model", lambda settings: model)
     settings = Settings(memory_extraction_enabled=False)

@@ -10,7 +10,7 @@ from human_chat.token_count import payload_tokens
 
 
 def context_references(context):
-    return {"task": context.task, "diagnostics": context.diagnostics,
+    return {"diagnostics": context.diagnostics,
             "bundles": [{"id": b.id, "critical": b.critical, "required": b.required,
                          "entries": [{"id": c.entry.id, "parent_id": c.entry.parent_id,
                                       "parent_version": c.entry.parent_version,

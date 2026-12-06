@@ -15,12 +15,10 @@ class Applicability(BaseModel):
     id: str
     purpose: Literal["constraint", "guidance", "background", "evidence", "history"]
     decision: Literal["needed", "optional", "exclude", "uncertain"]
-    reason: str
     bundle: str = ""
 
 
 class ContextAssessment(BaseModel):
-    task: str
     memories: list[Applicability] = Field(default_factory=list)
 
 
@@ -34,7 +32,6 @@ class ContextBundle:
 
 @dataclass
 class MemoryContext:
-    task: str = ""
     bundles: list[ContextBundle] = field(default_factory=list)
     diagnostics: list[str] = field(default_factory=list)
 
@@ -73,7 +70,6 @@ class MemoryContextBuilder:
             logger.exception("Memory applicability assessment failed")
             context.diagnostics.append("context_assessment_unavailable")
             return context
-        context.task = assessment.task
         candidates = {c.entry.id: c for c in recall.candidates}
         counts = {key: sum(m.id == key for m in assessment.memories) for key in candidates}
         grouped = {}

@@ -129,8 +129,8 @@ def _build_test_graph(
         ),
     ))
     item = service.get_item(result.item_id)
-    selector = AssessmentModel(ContextAssessment(task="讲解", memories=[Applicability(id=f"{item.id}@1",
-        purpose="guidance", decision="needed", reason="适用")]))
+    selector = AssessmentModel(ContextAssessment(memories=[Applicability(id=f"{item.id}@1",
+        purpose="guidance", decision="needed")]))
     retriever = memory_retriever or MemoryRetriever(search)
     registry = registry or ToolRegistry()
     return graph_module.build_graph(
