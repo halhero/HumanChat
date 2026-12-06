@@ -124,22 +124,24 @@ class ConversationService:
                 decisions = [request.decision] * len(ids)
                 rejection = request.message or rejection
             results = []
-            for item_id, choice in zip(ids, decisions, strict=True):
-                status = availability[item_id]
-                if status == "unknown":
-                    raise ReviewDecisionError("旧审批没有记录原工具来源，不能恢复执行。")
+            unsourced_names = []
+            for item, choice in zip(pending_review.public_payload["items"], decisions, strict=True):
+                status = availability[item["id"]]
                 if choice == "unavailable" and status != "unavailable":
                     raise ReviewDecisionError("该工具尚未确定为不可用。")
                 if status == "recovering" and choice == "approve":
                     raise ReviewDecisionError("原工具正在恢复，可拒绝但暂不能同意。")
                 if status == "unavailable" and choice == "approve":
                     raise ReviewDecisionError("原工具不可用，不能批准该调用。")
-                if choice == "unavailable":
+                if reason := item.get("unavailable_reason"):
+                    unsourced_names.append(item["title"])
+                    results.append({"type": "reject", "message": TOOL_UNAVAILABLE + reason})
+                elif choice == "unavailable":
                     results.append({"type": "reject", "message": TOOL_UNAVAILABLE})
                 else:
                     results.append({"type": "approve"} if choice == "approve" else
                                    {"type": "reject", "message": rejection})
-            return {"decisions": results}
+            return {"decisions": results, **({"legacy_review_names": unsourced_names} if unsourced_names else {})}
 
         if pending_review.kind == "user_input":
             decision = request.decision
@@ -182,7 +184,7 @@ class ConversationService:
         result = {}
         for item in review.public_payload.get("items", []):
             source = review.sources[item["id"]]
-            result[item["id"]] = self._application.tool_availability(item["title"], source) if source else "unknown"
+            result[item["id"]] = self._application.tool_availability(item["title"], source) if source else "unavailable"
         return result
 
     async def cancel_turn(self, turn_id: str) -> TurnStatus:

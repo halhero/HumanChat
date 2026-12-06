@@ -19,7 +19,7 @@ import { Settings } from "./components/Settings";
 import { getSettings, type SettingsSnapshot } from "./settingsClient";
 import { useAssistantListening } from "./hooks/useAssistantListening";
 import "./assistant.css";
-import { ReviewDialog } from "./components/ReviewDialog";
+import { ReviewDialog, UnavailableTool } from "./components/ReviewDialog";
 import { Sidebar } from "./components/Sidebar";
 import { useVoice } from "./hooks/useVoice";
 import type {
@@ -28,6 +28,7 @@ import type {
   ConversationEvent,
   ProgressEvent,
   ReviewDecision,
+  ReviewItem,
   ReviewRequest,
   SessionSummary,
 } from "./types";
@@ -68,6 +69,7 @@ function Workspace({ snapshot, onSaved }: {snapshot: SettingsSnapshot | null; on
   const [progress, setProgress] = useState<string | null>(null);
   const [currentTurnId, setCurrentTurnId] = useState<string | null>(null);
   const [review, setReview] = useState<ReviewRequest | null>(null);
+  const [skippedReview, setSkippedReview] = useState<{ session: string; items: ReviewItem[] } | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const streamControllerRef = useRef<AbortController | null>(null);
@@ -262,9 +264,14 @@ function Workspace({ snapshot, onSaved }: {snapshot: SettingsSnapshot | null; on
   const handleConversationEvent = (event: ConversationEvent) => {
     switch (event.type) {
       case "turn.started":
+        setSkippedReview(null);
         setProgress("正在理解你的问题");
         break;
       case "turn.resumed":
+        if (review?.kind === "tool" && activeSessionId) {
+          const items = review.items.filter(it => it.unavailable_reason);
+          if (items.length) setSkippedReview({ session: activeSessionId, items });
+        }
         setReview(null);
         setProgress("正在继续处理");
         break;
@@ -450,6 +457,10 @@ function Workspace({ snapshot, onSaved }: {snapshot: SettingsSnapshot | null; on
             {m === "assistant" ? "助手" : "聊天"}</button>)}</div>
         <button className="icon-button settings-open" title="设置" aria-label="设置" disabled={locked} onClick={() => { voice.stopPlayback(); setSettingsOpen(true); }}><Settings2 size={19}/></button>
       </nav>}
+      {!review && skippedReview && skippedReview.session === activeSessionId && <details className="review-receipt">
+        <summary>未执行的旧工具调用（{skippedReview.items.length}）</summary>
+        {skippedReview.items.map(item => <UnavailableTool key={item.id} item={item}/>)}
+      </details>}
       {mode === "assistant" ? <AssistantView
         avatar={snapshot?.active?.avatar ?? ""} hasSession={!!activeSession}
         reply={lastReply?.content}

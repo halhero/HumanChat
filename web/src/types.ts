@@ -21,7 +21,8 @@ export interface ReviewItem {
   title: string;
   description?: string;
   details?: Record<string, unknown>;
-  availability?: "ready" | "recovering" | "unavailable" | "unknown";
+  availability?: "ready" | "recovering" | "unavailable";
+  unavailable_reason?: string;
 }
 
 export interface ToolReviewRequest {

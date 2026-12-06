@@ -33,11 +33,6 @@ export function ReviewDialog({
   useEffect(() => setMessage(""), [review]);
 
   if (review.kind === "tool") {
-    if (review.items.some(it => it.availability === "unknown")) return <DialogFrame
-      icon={<ShieldAlert size={20}/>} title={review.title} description="旧审批未记录原工具来源，暂不能恢复执行。">
-      {review.items.map(it => <div className="review-item" key={it.id}><strong>{it.title}</strong>
-        <pre>{JSON.stringify(it.details, null, 2)}</pre></div>)}
-    </DialogFrame>;
     if ((assistantMode || restoringBatch) && turnId) return <ItemSequence key={turnId + review.items[0].id}
       review={review} turnId={turnId} submitting={submitting} listeningAllowed={listeningAllowed}
       onDecision={onDecision}/>;
@@ -146,14 +141,20 @@ function ItemSequence({ review, turnId, submitting, listeningAllowed, onDecision
   }, [item, submitting, settled, onDecision]);
   return <DialogFrame icon={<ShieldAlert size={20}/>} title={review.title}
     description={item ? `第 ${review.items.indexOf(item) + 1} / ${review.items.length} 项` : "本批审核已齐全"}>
-    {review.items.filter(it => it.availability === "unavailable").map(it =>
-      <p key={it.id}>{it.title}：工具不可用，未执行。</p>)}
+    {review.items.filter(it => it.availability === "unavailable").map(it => <UnavailableTool key={it.id} item={it}/>)}
     {item ? <CurrentTool key={item.id} item={item} turnId={turnId} submitting={submitting}
       listen={listeningAllowed && !submitting} choose={decision => setChoices([...choices, { id: item.id, decision }])}/>
       : sent.current && !submitting
         ? <button type="button" onClick={() => onDecision({ items: settled })}>重新提交整批决定</button>
         : <p role="status">正在提交整批决定</p>}
   </DialogFrame>;
+}
+
+export function UnavailableTool({ item }: { item: ReviewItem }) {
+  return <div className="review-item"><strong>{item.title}</strong>
+    <p>工具不可用，未执行。{item.unavailable_reason}</p>
+    {item.details && <pre>{JSON.stringify(item.details, null, 2)}</pre>}
+  </div>;
 }
 
 function CurrentTool({ item, turnId, submitting, listen, choose }: {

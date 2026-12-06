@@ -90,6 +90,9 @@ class ExecutorReview(AgentMiddleware):
         reply = messages[index]
         completed = {m.tool_call_id for m in messages[index + 1:] if isinstance(m, ToolMessage)}
         bindings = state.get("call_bindings", {})
+        # Replay the old checkpoint's actual interrupt, even without a bindings channel.
+        # New model responses always write that channel, including when it is empty.
+        legacy_names = (runtime.context or {}).get("legacy_review_names", ()) if "call_bindings" not in state else ()
         policies = {}
         pending = []
         for call in reply.tool_calls:
@@ -98,6 +101,8 @@ class ExecutorReview(AgentMiddleware):
             name = call["name"]
             if name == "ask_user":
                 decisions = ["respond", "reject"]
+            elif name in legacy_names:
+                decisions = ["reject"]
             elif (binding := bindings.get(call["id"])) is not None and binding["requires_confirmation"]:
                 decisions = ["approve", "reject"]
             else:

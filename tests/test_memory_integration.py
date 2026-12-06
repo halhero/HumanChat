@@ -86,7 +86,28 @@ def test_manual_memory_routes_are_not_exposed(monkeypatch, tmp_path):
         assert not memory.retriever.has_documents()
 
 
-@pytest.mark.parametrize("outcome", ["reject_loading", "approve_ready", "failed", "missing", "collision", "legacy"])
+def _write_old_review_format(patch, *, mixed):
+    from langchain.agents.middleware import HumanInTheLoopMiddleware
+    from human_chat.tool_discovery import ExecutorReview, ToolDiscovery, _BoundToolReview
+
+    if mixed:
+        create = _BoundToolReview._create_action_and_config
+        def omit_one_source(self, call, config, state, runtime):
+            action, review = create(self, call, config, state, runtime)
+            if call["name"] == "docs_search_files":
+                del action["source"]
+            return action, review
+        patch.setattr(_BoundToolReview, "_create_action_and_config", omit_one_source)
+    else:
+        # The pre-914a4cd graph wrote neither call_bindings nor action.source.
+        wrap = ToolDiscovery.wrap_model_call
+        review = HumanInTheLoopMiddleware(interrupt_on={
+            name: {"allowed_decisions": ["approve", "reject"]} for name in ("docs_search_files", "audit_send")})
+        patch.setattr(ToolDiscovery, "wrap_model_call", lambda self, req, handler: wrap(self, req, handler).model_response)
+        patch.setattr(ExecutorReview, "after_model", lambda self, state, runtime: review.after_model(state, runtime))
+
+
+@pytest.mark.parametrize("outcome", ["reject_loading", "approve_ready", "failed", "missing", "collision", "legacy", "mixed"])
 def test_mcp_review_reopens_from_sqlite_and_resumes_only_original_calls(monkeypatch, tmp_path, outcome):
     executed = []
     def proxy(name, owner):
@@ -106,7 +127,7 @@ def test_mcp_review_reopens_from_sqlite_and_resumes_only_original_calls(monkeypa
         if name == "audit":
             return [proxy("audit_send", "audit")]
         if name == "docs_search":
-            return [proxy("docs_search_files", "wrong")] if restarted and outcome in {"collision", "legacy"} else []
+            return [proxy("docs_search_files", "wrong")] if restarted and outcome in {"collision", "legacy", "mixed"} else []
         if restarted:
             attempts.append(name)
             assert await asyncio.to_thread(release.wait, 10)
@@ -134,27 +155,30 @@ def test_mcp_review_reopens_from_sqlite_and_resumes_only_original_calls(monkeypa
                                        else [0, 1] for t in texts]))
     model = FakeChatModel([discover("remote"), AIMessage(content="", tool_calls=[
         {"name": n, "id": n, "args": {"token": "test-secret"}} for n in ("docs_search_files", "audit_send")]),
+        *([AIMessage(content="", tool_calls=[{"name": "audit_send", "id": "fresh",
+                                             "args": {"token": "new-call"}}])] if outcome == "legacy" else []),
         AIMessage(content="done")])
     monkeypatch.setattr(graph_module, "create_chat_model", lambda settings: model)
     config = tmp_path / "servers.json"
     config.write_text(json.dumps({"servers": {n: {"connection": {"transport": "stdio", "command": "fixture",
                                          "args": []}} for n in sources}}))
-    settings = isolated_settings(tmp_path).model_copy(update={"mcp_config_path": config, "mcp_enabled": True})
-    if outcome == "legacy":
-        # Produce the original HITL action payload (args, name, description only).
-        from human_chat.tool_discovery import _BoundToolReview, HumanInTheLoopMiddleware
-        monkeypatch.setattr(_BoundToolReview, "_create_action_and_config",
-                            HumanInTheLoopMiddleware._create_action_and_config)
+    settings = isolated_settings(tmp_path).model_copy(update={"mcp_config_path": config, "mcp_enabled": True,
+                                                               "react_tool_call_limit": 4})
     def client():
         return TestClient(create_api(settings, env_path=tmp_path / ".env"),
                           base_url="http://localhost", client=("127.0.0.1", 5000))
 
-    with client() as http:
+    with monkeypatch.context() as writer, client() as http:
+        if outcome in {"legacy", "mixed"}:
+            _write_old_review_format(writer, mixed=outcome == "mixed")
         assert http.post("/api/v1/settings/start").is_success
         assert all(event.wait(3) for event in finished.values())
         sid = http.post("/api/v1/sessions").json()["id"]
         stream = http.post(f"/api/v1/sessions/{sid}/turns", json={"message": "remote"})
         assert "review.required" in stream.text and "test-secret" not in stream.text
+        actions = http.app.state.human_chat_application.get_pending_review(sid)["action_requests"]
+        assert [a.get("source") for a in actions] == [
+            None if outcome in {"legacy", "mixed"} else "mcp:docs", None if outcome == "legacy" else "mcp:audit"]
         assert not executed
     restarted = True
     for event in finished.values():
@@ -165,24 +189,23 @@ def test_mcp_review_reopens_from_sqlite_and_resumes_only_original_calls(monkeypa
             assert finished["audit"].wait(3) and finished["docs_search"].wait(3)
             pending = http.get(f"/api/v1/sessions/{sid}/turn").json()
             first, other = pending["review"]["items"]
-            if outcome == "legacy":
-                assert first["availability"] == other["availability"] == "unknown"
-                assert first["title"] == "docs_search_files" and first["details"] == {"token": "[REDACTED]"}
-                assert http.post(f"/api/v1/turns/{pending['id']}/decision",
-                                 json={"decision": "approve"}).status_code == 400
-                assert not executed
-                return
+            legacy_item = outcome in {"legacy", "mixed"}
             assert (first["title"], first["availability"], first["details"]) == (
-                "docs_search_files", "recovering", {"token": "[REDACTED]"})
-            assert other["availability"] == "ready"
+                "docs_search_files", "unavailable" if legacy_item else "recovering", {"token": "[REDACTED]"})
+            if legacy_item:
+                assert first["unavailable_reason"] == "旧审批未记录工具来源"
+            assert other["availability"] == ("unavailable" if outcome == "legacy" else "ready")
             decision_url = f"/api/v1/turns/{pending['id']}/decision"
             def decide(first_choice):
                 return http.post(decision_url, json={"items": [
-                    {"id": other["id"], "decision": "approve"}, {"id": first["id"], "decision": first_choice}]})
+                    {"id": other["id"], "decision": "unavailable" if outcome == "legacy" else "approve"},
+                    {"id": first["id"], "decision": first_choice}]})
             assert decide("approve").status_code == 400
             assert http.post(decision_url, json={"items": [{"id": other["id"], "decision": "approve"}]}).status_code == 400
             assert not executed
-            if outcome == "reject_loading":
+            if legacy_item:
+                result = decide("unavailable")
+            elif outcome == "reject_loading":
                 result = decide("reject")
             else:
                 release.set()
@@ -192,12 +215,20 @@ def test_mcp_review_reopens_from_sqlite_and_resumes_only_original_calls(monkeypa
                 if status == "unavailable":
                     assert decide("approve").status_code == 400 and not executed
                 result = decide("approve" if status == "ready" else "unavailable")
+            if outcome == "legacy":
+                # The next, newly generated approval must not inherit the old resume decision.
+                assert result.is_success and "review.required" in result.text and not executed
+                result = http.post(decision_url, json={"decision": "reject"})
             assert result.is_success and "turn.completed" in result.text
-            assert sorted(executed) == sorted([("audit", "test-secret")] +
-                ([("docs", "test-secret")] if outcome == "approve_ready" else []))
+            expected = [] if outcome == "legacy" else [("audit", "test-secret")]
+            if outcome == "approve_ready":
+                expected.append(("docs", "test-secret"))
+            assert sorted(executed) == sorted(expected)
             feedback = next(msg for call in model.calls for msg in call if isinstance(msg, ToolMessage)
                             and msg.tool_call_id == "docs_search_files")
-            if outcome == "reject_loading":
+            if legacy_item:
+                assert feedback.status == "error" and feedback.content == "工具不可用，未执行。旧审批未记录工具来源"
+            elif outcome == "reject_loading":
                 assert "用户拒绝" in feedback.content
             elif outcome != "approve_ready":
                 assert "工具不可用，未执行" in feedback.content and feedback.status == "error"

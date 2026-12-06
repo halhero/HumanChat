@@ -7,7 +7,7 @@ from human_chat.conversation.models import (
     PendingReview,
     ReviewDecisionError,
 )
-from human_chat.tool_review import redact_tool_arguments
+from human_chat.tool_review import LEGACY_SOURCE_REASON, redact_tool_arguments
 
 
 def extract_interrupt_payloads(update: dict) -> list[Any]:
@@ -72,12 +72,16 @@ def create_pending_review(payload: Any) -> PendingReview:
         items, sources = [], {}
         for index, action in enumerate(action_requests):
             item_id = f"{payload['interrupt_id']}:{index}"
-            sources[item_id] = action.get("source")
-            items.append({
+            source = action.get("source")
+            sources[item_id] = source if isinstance(source, str) and source.strip() else None
+            item = {
                 "id": item_id, "title": action["name"],
                 "description": "只读外部操作" if action.get("read_only") else "可能修改外部状态",
                 "details": redact_tool_arguments(action["args"]),
-            })
+            }
+            if not sources[item_id]:
+                item.update(availability="unavailable", unavailable_reason=LEGACY_SOURCE_REASON)
+            items.append(item)
         return PendingReview(kind="tool", sources=sources, public_payload={
             "kind": "tool", "title": "确认外部操作",
             "description": "此操作可能影响外部数据，请确认后继续。", "items": items,

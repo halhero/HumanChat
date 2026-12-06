@@ -12,6 +12,7 @@ SENSITIVE_KEY_PATTERN = re.compile(
 
 
 TOOL_UNAVAILABLE = "工具不可用，未执行。"
+LEGACY_SOURCE_REASON = "旧审批未记录工具来源"
 
 
 def redact_tool_arguments(value):

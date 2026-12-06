@@ -379,8 +379,9 @@ class HumanChatApplication:
         session = self.get_session(session_id)
         yield from self._stream_graph(
             session,
-            Command(resume=value),
+            Command(resume={"decisions": value["decisions"]}),
             control=control,
+            legacy_review_names=value.get("legacy_review_names"),
         )
 
     @staticmethod
@@ -394,12 +395,14 @@ class HumanChatApplication:
         *,
         control: RunControl,
         question: str | None = None,
+        legacy_review_names: list[str] | None = None,
     ) -> Iterator[tuple[str, Any]]:
         latest_state: dict = {}
         try:
             for mode, data in self._graph.stream(
                 graph_input,
                 config=self._graph_config(session.thread_id),
+                context={"legacy_review_names": legacy_review_names} if legacy_review_names else None,
                 stream_mode=["updates", "values", "custom"],
                 durability="sync",
                 control=control,
