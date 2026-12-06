@@ -57,7 +57,7 @@ def test_self_contained_request_is_resolved_without_memory_recall():
     }], question="解释 Python 装饰器的工作原理")
 
     assert understanding.resolved_request == "解释 Python 装饰器的工作原理。"
-    assert understanding.clarification_question == ""
+    assert understanding.outcome == "resolved"
     assert understanding.execution_mode == "react"
     assert len(model.calls) == 1
     assert model.calls[0]["schema"] is TriageDecision
@@ -94,7 +94,7 @@ def test_material_ambiguity_returns_one_minimal_clarification_question():
         "clarification_question": "你希望把哪份内容发送给哪位接收者？",
     }], question="把它发给他")
 
-    assert understanding.resolved_request == ""
+    assert understanding.outcome == "clarify"
     assert understanding.clarification_question == "你希望把哪份内容发送给哪位接收者？"
     assert len(model.calls) == 1
 

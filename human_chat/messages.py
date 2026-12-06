@@ -8,6 +8,24 @@ from langchain_core.messages import AIMessage, HumanMessage
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
 
+def message_text(message) -> str:
+    content = getattr(message, "content", "")
+    if isinstance(content, str):
+        return content.strip()
+    if not isinstance(content, list):
+        return str(content).strip()
+
+    parts = []
+    for block in content:
+        if isinstance(block, str):
+            parts.append(block)
+        elif isinstance(block, dict) and block.get("text") is not None:
+            parts.append(str(block["text"]))
+        elif getattr(block, "text", None) is not None:
+            parts.append(str(block.text))
+    return "".join(parts).strip()
+
+
 class SourceMessage(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     id: str = Field(min_length=1)

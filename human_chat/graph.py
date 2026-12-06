@@ -15,30 +15,28 @@ from langgraph.types import Command
 from human_chat.character import Character, load_character
 from human_chat.config import Settings, load_settings
 from human_chat.execution import (
-    CREATE_PLAN_PROMPT,
-    DISCOVERY_PROMPT,
-    PLAN_STEP_PROMPT,
-    REPLAN_PROMPT,
-    SUMMARY_PLAN_PROMPT,
     ExecutionPlan,
     InitialPlanningResult,
     CapabilityQueries,
     ReplanDecision,
     StepExecutionRecord,
     StepResultSubmission,
-    ask_user,
+    StepToolLimit,
 )
 from human_chat.logging_config import get_logger
+from human_chat.history import select_recent_turns
 from human_chat.llm import create_chat_model
 from human_chat.memory.retrieval import MemoryRetriever
-from human_chat.memory.request import assemble_request, check_request_budget, context_references, recent_history
+from human_chat.memory.request import assemble_request, check_request_budget, context_references
 from human_chat.memory.service import MemoryService
-from human_chat.messages import SourceMessage, new_source
+from human_chat.messages import SourceMessage, message_text, new_source
 from human_chat.request_understanding import invoke_request_understanding
 from human_chat.schemas import ChatState
 from human_chat.tool_provider import ToolRegistry
 from human_chat.tool_search import ToolSearch
-from human_chat.tool_discovery import ExecutorReview, StepToolLimit, ToolDiscovery, make_search_tool
+from human_chat.tool_discovery import DISCOVERY_PROMPT, ToolDiscovery, make_search_tool
+from human_chat.tool_review import ExecutorReview, ask_user
+from human_chat.plan_prompts import CREATE_PLAN_PROMPT, PLAN_STEP_PROMPT, REPLAN_PROMPT, SUMMARY_PLAN_PROMPT
 
 
 logger = get_logger(__name__)
@@ -91,29 +89,6 @@ def _build_system_prompt(character, resolved_request: str) -> str:
         "必须以原始用户消息为准：\n"
         + derived
     )
-
-
-def _message_text(message) -> str:
-    content = getattr(message, "content", "")
-    if isinstance(content, str):
-        return content.strip()
-    if not isinstance(content, list):
-        return str(content).strip()
-
-    parts = []
-    for block in content:
-        if isinstance(block, str):
-            parts.append(block)
-            continue
-        if isinstance(block, dict):
-            text = block.get("text")
-            if text is not None:
-                parts.append(str(text))
-                continue
-        text = getattr(block, "text", None)
-        if text is not None:
-            parts.append(str(text))
-    return "".join(parts).strip()
 
 
 def build_graph(
@@ -186,9 +161,9 @@ def build_graph(
         }
 
     def _build_recent_context_payload(state: ChatState) -> list[dict[str, str]]:
-        recent = recent_history(state.messages, settings.memory_history_tokens)
+        recent = select_recent_turns(state.messages, settings.memory_history_tokens)
         return [
-            {"role": message.type, "content": _message_text(message)}
+            {"role": message.type, "content": message_text(message)}
             for message in recent
         ]
 
@@ -200,11 +175,7 @@ def build_graph(
             _build_recent_context_payload(state),
             reply_language=active_character.reply_language,
         )
-        return {
-            "resolved_request": result.resolved_request,
-            "clarification_question": result.clarification_question,
-            "execution_mode": result.execution_mode,
-        }
+        return result.model_dump(exclude={"outcome"})
 
     def build_memory_context(state: ChatState):
         memory_context = context_references(
@@ -227,7 +198,7 @@ def build_graph(
             {"messages": conversation, "loaded_tool_names": []},
             config=config,
         )
-        assistant_text = _message_text(result["messages"][-1])
+        assistant_text = message_text(result["messages"][-1])
         if not assistant_text:
             raise RuntimeError("Agent did not return a user-facing reply")
         return {"assistant_text": assistant_text}
@@ -407,7 +378,7 @@ def build_graph(
                 "end_reason": state.plan_end_reason,
             }, ensure_ascii=False)),
         ])
-        return {"assistant_text": _message_text(response)}
+        return {"assistant_text": message_text(response)}
 
     def build_request(state, current, tools):
         conversation, diagnostics = assemble_request(_build_system_prompt(active_character, state.resolved_request), state.messages,
@@ -435,7 +406,7 @@ def build_graph(
                         )),
                         HumanMessage(content=assistant_text),
                     ], **options)
-                    speech_text = _message_text(response)
+                    speech_text = message_text(response)
                     if not speech_text:
                         logger.warning("Empty speech script (finish_reason=%s)", response.response_metadata.get("finish_reason"))
                 except GraphBubbleUp:

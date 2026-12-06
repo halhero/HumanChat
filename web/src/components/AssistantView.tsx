@@ -1,4 +1,5 @@
 import { LoaderCircle, Plus, SendHorizontal, Square, Volume2 } from "lucide-react";
+import { MESSAGE_MAX_LENGTH, submitOnEnter } from "./composerInput";
 
 // Only files supplied for formal presets belong in this directory.
 const portraits = import.meta.glob<string>("../assets/avatars/*.{webp,png,jpg,jpeg}", {
@@ -44,9 +45,9 @@ export function AssistantView(p: Props) {
     <footer className="composer-area">
       {!p.hasSession && !p.loading ? <button className="primary-button" onClick={p.onCreate}><Plus size={18}/>新建对话</button>
       : <form className="composer" onSubmit={e => { e.preventDefault(); p.onSend(); }}>
-        <textarea aria-label="消息内容" placeholder="输入消息" rows={1} maxLength={20000}
+        <textarea aria-label="消息内容" placeholder="输入消息" rows={1} maxLength={MESSAGE_MAX_LENGTH}
           value={p.partial || p.draft} disabled={p.loading || p.busy} onChange={e => p.onDraft(e.target.value)}
-          onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); p.onSend(); } }} />
+          onKeyDown={e => { if (!e.nativeEvent.isComposing) submitOnEnter(e, p.onSend); }} />
         {p.busy ? <button type="button" className="composer__action" onClick={p.onCancel} title="停止生成" aria-label="停止生成"><Square size={16}/></button>
           : <button className="composer__action" disabled={p.loading || !!p.partial || !p.draft.trim()} title="发送消息" aria-label="发送消息">
             {p.loading ? <LoaderCircle className="spin" size={18}/> : <SendHorizontal size={18}/>}

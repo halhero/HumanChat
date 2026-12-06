@@ -280,7 +280,7 @@ async def apply(request, *, start):
                 raise ApiError(500, "settings_save_failed", "Cannot write the local settings files.") from None
         if start:
             try:
-                state.start(settings)
+                state.start(settings, character)
             except Exception:
                 raise ApiError(503, "startup_failed", "Could not start HumanChat. Check the saved settings.") from None
             state.active_preferences = dict(avatar=character.avatar, auto_speak=character.auto_speak,

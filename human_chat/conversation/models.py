@@ -3,15 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
-from datetime import datetime
+from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Any
 
 from langgraph.runtime import RunControl
-
-from human_chat.session_models import now_local
-
 
 STREAM_END = object()
 
@@ -56,10 +52,25 @@ class ConversationEvent:
 
 
 @dataclass(frozen=True)
-class PendingReview:
-    kind: Literal["tool", "user_input"]
-    public_payload: dict[str, Any]
-    sources: dict[str, str | None] = field(default_factory=dict)
+class PendingToolCall:
+    id: str
+    name: str
+    source: str | None
+    read_only: bool
+    details: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class ToolReview:
+    items: tuple[PendingToolCall, ...]
+
+
+@dataclass(frozen=True)
+class UserInputReview:
+    question: str
+
+
+PendingReview = ToolReview | UserInputReview
 
 
 @dataclass
@@ -70,7 +81,6 @@ class ConversationTurn:
     pending_review: PendingReview | None = None
     control: RunControl | None = None
     task: asyncio.Task | None = None
-    updated_at: datetime = field(default_factory=now_local)
 
 
 @dataclass(frozen=True)

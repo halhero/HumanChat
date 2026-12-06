@@ -10,7 +10,6 @@ from pydantic import (
     Field,
     RootModel,
     field_validator,
-    model_validator,
 )
 
 from human_chat.execution import ExecutionMode
@@ -125,42 +124,8 @@ class TriageDecision(RootModel[TriageOutcome]):
     pass
 
 
-class RequestUnderstanding(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    resolved_request: str = ""
-    clarification_question: str = ""
-    execution_mode: ExecutionMode = "react"
-
-    @model_validator(mode="after")
-    def validate_exclusive_result(self):
-        self.resolved_request = self.resolved_request.strip()
-        self.clarification_question = self.clarification_question.strip()
-        if bool(self.resolved_request) == bool(self.clarification_question):
-            raise ValueError(
-                "Exactly one of resolved_request or clarification_question must be provided"
-            )
-        return self
-
-
-class ResolvedUnderstanding(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    outcome: Literal["resolved"]
-    resolved_request: str
-    execution_mode: ExecutionMode
-
-    @field_validator("resolved_request")
-    @classmethod
-    def validate_resolved_request(cls, value: str) -> str:
-        value = value.strip()
-        if not value:
-            raise ValueError("resolved_request must not be empty")
-        return value
-
-
 MemoryTriageOutcome = Annotated[
-    ResolvedUnderstanding | ClarifyTriage,
+    ResolvedTriage | ClarifyTriage,
     Field(discriminator="outcome"),
 ]
 
@@ -192,7 +157,7 @@ def invoke_request_understanding(
     recent_context: list[dict[str, str]],
     *,
     reply_language: str | None = None,
-) -> RequestUnderstanding:
+) -> ResolvedTriage | ClarifyTriage:
     clarification_language = (
         f"\n如需澄清，请用 {reply_language} 撰写面向用户的 clarification_question。"
         if reply_language else ""
@@ -208,22 +173,15 @@ def invoke_request_understanding(
         payload,
     ).root
 
-    if decision.outcome == "resolved":
-        return RequestUnderstanding(
-            resolved_request=decision.resolved_request,
-            execution_mode=decision.execution_mode,
-        )
-    if decision.outcome == "clarify":
-        return RequestUnderstanding(
-            clarification_question=decision.clarification_question
-        )
+    if decision.outcome != "search_memory":
+        return decision
 
     recall = retriever.recall(
         decision.memory_query,
         purpose="triage",
         limit=TRIAGE_MEMORY_LIMIT,
     )
-    final_decision = _invoke_structured(
+    return _invoke_structured(
         llm,
         MemoryTriageDecision,
         MEMORY_TRIAGE_PROMPT + clarification_language,
@@ -235,11 +193,3 @@ def invoke_request_understanding(
             ],
         },
     ).root
-    if final_decision.outcome == "resolved":
-        return RequestUnderstanding(
-            resolved_request=final_decision.resolved_request,
-            execution_mode=final_decision.execution_mode,
-        )
-    return RequestUnderstanding(
-        clarification_question=final_decision.clarification_question,
-    )

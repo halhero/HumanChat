@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import tool
+from langgraph.runtime import RunControl
 from langgraph.store.memory import InMemoryStore
 
 import human_chat.application as application_module
@@ -18,7 +19,7 @@ from human_chat.api.models import ItemizedReviewRequest, ReviewDecisionRequest
 from human_chat.character import Character, CharacterTtsConfig
 from human_chat.config import Settings
 from human_chat.conversation import ConversationService
-from human_chat.conversation.models import PendingReview, ReviewDecisionError
+from human_chat.conversation.models import PendingToolCall, ToolReview, UserInputReview, ReviewDecisionError
 from human_chat.memory.context import (
     Applicability,
     ContextAssessment,
@@ -36,6 +37,7 @@ from human_chat.messages import new_source
 from human_chat.request_understanding import TriageDecision
 from human_chat.tool_provider import RegisteredTool, ToolPolicy, ToolRegistry
 from human_chat.tool_search import ToolSearch
+from tests.application_settings import isolated_settings
 from tests.test_memory_context import AssessmentModel
 from tests.test_memory_maintenance import operation
 
@@ -884,11 +886,10 @@ def test_plan_hard_limit_stops_before_another_step(monkeypatch):
 
 
 def test_review_decisions_map_to_their_own_resume_protocol():
-    tool_review = PendingReview(
-        kind="tool",
-        public_payload={"items": [{"id": "first"}, {"id": "second"}]},
-    )
-    user_input = PendingReview(kind="user_input", public_payload={})
+    tool_review = ToolReview(tuple(
+        PendingToolCall(call_id, "lookup", "local", True, {}) for call_id in ("first", "second")
+    ))
+    user_input = UserInputReview("请补充")
     with pytest.raises(ReviewDecisionError):
         ConversationService._resume_value(user_input, ItemizedReviewRequest(
             items=[{"id": "first", "decision": "approve"}]), {})
@@ -957,6 +958,33 @@ def test_completed_turn_enqueues_known_source_without_converting_history(monkeyp
     )
 
     assert enqueued[0]["source_id"] == source.id
+
+
+def test_session_listing_does_not_check_checkpoint_or_rewrite_metadata(tmp_path, monkeypatch):
+    with open_human_chat_application(isolated_settings(tmp_path)) as app:
+        first = app.create_session()
+        second = app.create_session()
+        monkeypatch.setattr(type(app._checkpoint), "has_thread",
+                            lambda *_: pytest.fail("listing queried the checkpoint"))
+        monkeypatch.setattr(app._sessions, "save", lambda *_: pytest.fail("listing wrote metadata"))
+        assert len(app.list_sessions(limit=1)) == 1
+        assert {s.id for s in app.list_sessions()} == {first.id, second.id}
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_disabled_extraction_does_not_read_graph_state_at_turn_end(tmp_path, monkeypatch, fail):
+    model = FakeChatModel([AIMessage(content="reply")],
+                          understanding_responses=[ValueError("triage failed")] if fail else [])
+    monkeypatch.setattr(graph_module, "create_chat_model", lambda settings: model)
+    with open_human_chat_application(isolated_settings(tmp_path)) as app:
+        session = app.create_session()
+        monkeypatch.setattr(app._graph, "get_state", lambda *_: pytest.fail("unnecessary snapshot"))
+        stream = app.stream_turn(session.id, "question", control=RunControl())
+        if fail:
+            with pytest.raises(ValueError, match="triage failed"):
+                list(stream)
+        else:
+            assert any(mode == "updates" and "finalize_reply" in data for mode, data in list(stream))
 
 
 def test_startup_does_not_scan_session_repository(monkeypatch, tmp_path):

@@ -6,7 +6,8 @@ import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 
 import human_chat.graph as graph_module
-import human_chat.memory.request as request_module
+import human_chat.history as history_module
+from human_chat.history import select_recent_turns
 from human_chat.config import Settings
 from human_chat.memory.context import (
     Applicability,
@@ -19,12 +20,11 @@ from human_chat.memory.repository import SqliteMemoryRepository
 from human_chat.memory.request import (
     assemble_request,
     context_references,
-    recent_history,
-    recent_history_before,
 )
 from human_chat.memory.retrieval import MemoryRetriever
 from human_chat.memory.service import LongTermMemoryService
-from human_chat.memory.tokens import MemoryBudgetError, payload_tokens
+from human_chat.memory.tokens import MemoryBudgetError
+from human_chat.token_count import payload_tokens
 from human_chat.tool_provider import ToolRegistry
 from tests.test_graph import FakeChatModel
 from tests.test_memory_context import AssessmentModel
@@ -89,9 +89,9 @@ def test_recent_history_before_only_visits_token_bounded_tail(monkeypatch):
             return super().__getitem__(key)
 
     tracked = TrackingMessages(messages)
-    monkeypatch.setattr(request_module, "payload_tokens", lambda payload: len(payload) * 10)
+    monkeypatch.setattr(history_module, "payload_tokens", lambda payload: len(payload) * 10)
 
-    selected = recent_history_before(tracked, "current", 20)
+    selected = select_recent_turns(tracked, 20, before_id="current")
 
     assert [message.id for message in selected] == ["user-199", "assistant-199"]
     assert min(tracked.visited) >= len(tracked) - 5
@@ -116,9 +116,9 @@ def test_recent_history_only_visits_token_bounded_tail(monkeypatch):
             return super().__getitem__(key)
 
     tracked = TrackingMessages(messages)
-    monkeypatch.setattr(request_module, "payload_tokens", lambda payload: len(payload) * 10)
+    monkeypatch.setattr(history_module, "payload_tokens", lambda payload: len(payload) * 10)
 
-    selected = recent_history(tracked, 20)
+    selected = select_recent_turns(tracked, 20)
 
     assert [message.id for message in selected] == ["user-199", "assistant-199"]
     assert min(tracked.visited) >= len(tracked) - 4

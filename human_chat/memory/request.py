@@ -5,7 +5,8 @@ import json
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
-from human_chat.memory.tokens import MemoryBudgetError, payload_tokens
+from human_chat.memory.tokens import MemoryBudgetError
+from human_chat.token_count import payload_tokens
 
 
 def context_references(context):
@@ -24,46 +25,6 @@ def history_groups(messages):
             groups.append([])
         groups[-1].append(message)
     return groups
-
-
-def recent_history(messages, budget):
-    selected = []
-    index = len(messages) - 1
-    while index >= 0:
-        end = index + 1
-        while index > 0 and not isinstance(messages[index], HumanMessage):
-            index -= 1
-        group = messages[index:end]
-        trial = [*group, *selected]
-        if payload_tokens([m.model_dump(mode="json") for m in trial]) > budget:
-            break
-        selected = trial
-        index -= 1
-    return selected
-
-
-def recent_history_before(messages, before_id, budget):
-    before = next(
-        (index for index in range(len(messages) - 1, -1, -1)
-         if messages[index].id == before_id),
-        None,
-    )
-    if before is None:
-        raise ValueError("Memory source is not present in its checkpoint history")
-
-    selected = []
-    index = before - 1
-    while index >= 0:
-        end = index + 1
-        while index > 0 and not isinstance(messages[index], HumanMessage):
-            index -= 1
-        group = messages[index:end]
-        trial = [*group, *selected]
-        if payload_tokens([message.model_dump(mode="json") for message in trial]) > budget:
-            break
-        selected = trial
-        index -= 1
-    return selected
 
 
 def _selected_memory_record(entry, item):

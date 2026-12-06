@@ -16,22 +16,27 @@ from human_chat.conversation.models import (
     ConversationEvent,
     ConversationStream,
     ConversationTurn,
+    PendingReview,
     ReviewDecisionError,
     SessionBusyError,
     SessionNotFoundError,
     TurnNotFoundError,
+    ToolReview,
     TurnSnapshot,
     TurnStateError,
     TurnStatus,
+    UserInputReview,
 )
 from human_chat.conversation.protocol import (
     create_pending_review,
     extract_interrupt_payloads,
     progress_event,
+    public_review,
+    public_tool_item,
 )
 from human_chat.logging_config import get_logger
 from human_chat.session_models import now_local
-from human_chat.tool_review import TOOL_UNAVAILABLE
+from human_chat.tool_review import LEGACY_SOURCE_REASON, TOOL_UNAVAILABLE
 
 if TYPE_CHECKING:
     from human_chat.api.models import ItemizedReviewRequest, ReviewDecisionRequest
@@ -98,7 +103,6 @@ class ConversationService:
             resume_value = self._resume_value(turn.pending_review, decision, self._availability(turn.pending_review))
             turn.status = TurnStatus.RUNNING
             turn.pending_review = None
-            turn.updated_at = now_local()
             return self._start_phase(
                 turn,
                 graph_input=resume_value,
@@ -106,12 +110,12 @@ class ConversationService:
             )
 
     @staticmethod
-    def _resume_value(pending_review, request: ReviewDecisionRequest | ItemizedReviewRequest,
+    def _resume_value(pending_review: PendingReview, request: ReviewDecisionRequest | ItemizedReviewRequest,
                       availability: dict[str, str]) -> dict:
-        if hasattr(request, "items") and pending_review.kind != "tool":
+        if hasattr(request, "items") and not isinstance(pending_review, ToolReview):
             raise ReviewDecisionError("逐项决定只适用于工具确认。")
-        if pending_review.kind == "tool":
-            ids = [item["id"] for item in pending_review.public_payload["items"]]
+        if isinstance(pending_review, ToolReview):
+            ids = [item.id for item in pending_review.items]
             rejection = "用户拒绝执行该工具调用，不要重试同一操作。"
             if hasattr(request, "items"):
                 choices = {item.id: item.decision for item in request.items}
@@ -125,17 +129,17 @@ class ConversationService:
                 rejection = request.message or rejection
             results = []
             unsourced_names = []
-            for item, choice in zip(pending_review.public_payload["items"], decisions, strict=True):
-                status = availability[item["id"]]
+            for item, choice in zip(pending_review.items, decisions, strict=True):
+                status = availability[item.id]
                 if choice == "unavailable" and status != "unavailable":
                     raise ReviewDecisionError("该工具尚未确定为不可用。")
                 if status == "recovering" and choice == "approve":
                     raise ReviewDecisionError("原工具正在恢复，可拒绝但暂不能同意。")
                 if status == "unavailable" and choice == "approve":
                     raise ReviewDecisionError("原工具不可用，不能批准该调用。")
-                if reason := item.get("unavailable_reason"):
-                    unsourced_names.append(item["title"])
-                    results.append({"type": "reject", "message": TOOL_UNAVAILABLE + reason})
+                if item.source is None:
+                    unsourced_names.append(item.name)
+                    results.append({"type": "reject", "message": TOOL_UNAVAILABLE + LEGACY_SOURCE_REASON})
                 elif choice == "unavailable":
                     results.append({"type": "reject", "message": TOOL_UNAVAILABLE})
                 else:
@@ -143,7 +147,7 @@ class ConversationService:
                                    {"type": "reject", "message": rejection})
             return {"decisions": results, **({"legacy_review_names": unsourced_names} if unsourced_names else {})}
 
-        if pending_review.kind == "user_input":
+        if isinstance(pending_review, UserInputReview):
             decision = request.decision
             if decision == "respond":
                 return {
@@ -169,23 +173,24 @@ class ConversationService:
         async with self._lock:
             turn = self._require_turn(turn_id)
             review = turn.pending_review
-            if turn.status != TurnStatus.AWAITING_REVIEW or not review or review.kind != "tool":
+            if turn.status != TurnStatus.AWAITING_REVIEW or not isinstance(review, ToolReview):
                 raise TurnStateError("当前没有待确认的工具。")
-            item = next((it for it in review.public_payload["items"] if it["id"] == item_id), None)
+            item = next((it for it in review.items if it.id == item_id), None)
             if item is None:
                 raise ReviewDecisionError("当前待审批次中没有该工具。")
-        decision = await asyncio.to_thread(self._application.interpret_review_speech, item, text.strip())
+        decision = await asyncio.to_thread(self._application.interpret_review_speech, public_tool_item(item), text.strip())
         async with self._lock:
             if turn.pending_review is not review:
                 raise TurnStateError("该审核请求已经结束。")
         return decision
 
-    def _availability(self, review):
-        result = {}
-        for item in review.public_payload.get("items", []):
-            source = review.sources[item["id"]]
-            result[item["id"]] = self._application.tool_availability(item["title"], source) if source else "unavailable"
-        return result
+    def _availability(self, review: PendingReview) -> dict[str, str]:
+        if not isinstance(review, ToolReview):
+            return {}
+        return {
+            item.id: self._application.tool_availability(item.name, item.source) if item.source else "unavailable"
+            for item in review.items
+        }
 
     async def cancel_turn(self, turn_id: str) -> TurnStatus:
         async with self._lock:
@@ -196,12 +201,10 @@ class ConversationService:
                 )
                 turn.status = TurnStatus.CANCELLED
                 turn.pending_review = None
-                turn.updated_at = now_local()
                 self._release_session(turn)
                 return turn.status
             if turn.status == TurnStatus.RUNNING:
                 turn.status = TurnStatus.CANCELLING
-                turn.updated_at = now_local()
                 if turn.control is not None:
                     turn.control.request_drain("user_cancelled")
                 return turn.status
@@ -228,11 +231,7 @@ class ConversationService:
 
     def _snapshot(self, turn: ConversationTurn) -> TurnSnapshot:
         review = turn.pending_review
-        payload = review.public_payload if review else None
-        if review and review.kind == "tool":
-            availability = self._availability(review)
-            payload = {**payload, "items": [{**item, "availability": availability[item["id"]]}
-                                            for item in payload["items"]]}
+        payload = public_review(review, self._availability(review)) if review else None
         return TurnSnapshot(
             id=turn.id,
             session_id=turn.session_id,
@@ -366,7 +365,7 @@ class ConversationService:
                     queue.put_nowait(
                         ConversationEvent(
                             "review.required",
-                            {"turn_id": turn.id, **review.public_payload},
+                            {"turn_id": turn.id, **public_review(review)},
                         )
                     )
                 else:
@@ -375,7 +374,6 @@ class ConversationService:
                     queue.put_nowait(
                         ConversationEvent("turn.completed", {"turn_id": turn.id})
                     )
-                turn.updated_at = now_local()
         finally:
             turn.control = None
             queue.put_nowait(STREAM_END)
@@ -454,7 +452,6 @@ class ConversationService:
             )
         async with self._lock:
             turn.status = status
-            turn.updated_at = now_local()
             self._release_session(turn)
             if status == TurnStatus.CANCELLED:
                 event = ConversationEvent("turn.cancelled", {"turn_id": turn.id})

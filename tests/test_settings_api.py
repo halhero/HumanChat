@@ -40,10 +40,11 @@ def test_gate_retry_single_start_and_restart_only_prefs(files, monkeypatch):
     opened = []
 
     @contextmanager
-    def open_resources(settings):
+    def open_resources(settings, *, character):
         opened.append(settings)
         if len(opened) == 1:
             raise RuntimeError("sensitive provider details")
+        assert character.reply_language == "zh" and character.tts.text_lang == "ja"
         yield object()
         opened.append("closed")
 

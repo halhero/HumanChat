@@ -9,8 +9,9 @@ import {
   Volume2,
   VolumeX,
 } from "lucide-react";
-import { FormEvent, KeyboardEvent, useEffect, useRef } from "react";
+import { FormEvent, useEffect, useRef } from "react";
 
+import { MESSAGE_MAX_LENGTH, submitOnEnter } from "./composerInput";
 import type { ChatMessage } from "../types";
 
 interface ChatViewProps {
@@ -74,13 +75,6 @@ export function ChatView({
   const submit = (event: FormEvent) => {
     event.preventDefault();
     onSubmit();
-  };
-
-  const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.key === "Enter" && !event.shiftKey) {
-      event.preventDefault();
-      onSubmit();
-    }
   };
 
   return (
@@ -253,10 +247,10 @@ export function ChatView({
             rows={1}
             value={draft}
             onChange={(event) => onDraftChange(event.target.value)}
-            onKeyDown={handleKeyDown}
+            onKeyDown={event => submitOnEnter(event, onSubmit)}
             placeholder={hasSession ? "输入消息" : "暂无活动会话"}
             disabled={!hasSession || loadingHistory || busy || transcribing}
-            maxLength={20_000}
+            maxLength={MESSAGE_MAX_LENGTH}
             aria-label="消息内容"
           />
           {busy ? (

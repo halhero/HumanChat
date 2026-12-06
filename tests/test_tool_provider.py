@@ -67,7 +67,7 @@ def test_local_policy_omissions_and_invalid_declarations(tmp_path, monkeypatch, 
     import human_chat.application as application
     import human_chat.graph as graph
     from tests.test_graph import FakeChatModel, discover, stub_embeddings
-    from tests.test_memory_integration import isolated_settings
+    from tests.application_settings import isolated_settings
 
     model = FakeChatModel([discover("readonly"), AIMessage(content="", tool_calls=[
         {"id": "read", "name": "readonly", "args": {}}]), AIMessage(content="stopped")])

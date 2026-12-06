@@ -5,7 +5,10 @@ from typing import Any
 from human_chat.conversation.models import (
     ConversationEvent,
     PendingReview,
+    PendingToolCall,
     ReviewDecisionError,
+    ToolReview,
+    UserInputReview,
 )
 from human_chat.tool_review import LEGACY_SOURCE_REASON, redact_tool_arguments
 
@@ -59,32 +62,40 @@ def create_pending_review(payload: Any) -> PendingReview:
         if any(action.get("name") == "ask_user" for action in action_requests):
             if len(action_requests) != 1 or action_requests[0].get("name") != "ask_user":
                 raise ReviewDecisionError("不支持同时请求用户输入和普通工具。")
-            return PendingReview(
-                kind="user_input",
-                public_payload={
-                    "kind": "user_input",
-                    "question": action_requests[0].get("args", {}).get(
-                        "question", ""
-                    ),
-                },
-            )
+            return UserInputReview(action_requests[0].get("args", {}).get("question", ""))
 
-        items, sources = [], {}
+        items = []
         for index, action in enumerate(action_requests):
-            item_id = f"{payload['interrupt_id']}:{index}"
             source = action.get("source")
-            sources[item_id] = source if isinstance(source, str) and source.strip() else None
-            item = {
-                "id": item_id, "title": action["name"],
-                "description": "只读外部操作" if action.get("read_only") else "可能修改外部状态",
-                "details": redact_tool_arguments(action["args"]),
-            }
-            if not sources[item_id]:
-                item.update(availability="unavailable", unavailable_reason=LEGACY_SOURCE_REASON)
-            items.append(item)
-        return PendingReview(kind="tool", sources=sources, public_payload={
-            "kind": "tool", "title": "确认外部操作",
-            "description": "此操作可能影响外部数据，请确认后继续。", "items": items,
-        })
+            items.append(PendingToolCall(
+                id=f"{payload['interrupt_id']}:{index}",
+                name=action["name"],
+                source=source if isinstance(source, str) and source.strip() else None,
+                read_only=bool(action.get("read_only")),
+                details=redact_tool_arguments(action["args"]),
+            ))
+        return ToolReview(tuple(items))
 
     raise ReviewDecisionError("暂不支持这种确认请求。")
+
+
+def public_tool_item(item: PendingToolCall, availability: str | None = None) -> dict:
+    data = {
+        "id": item.id, "title": item.name,
+        "description": "只读外部操作" if item.read_only else "可能修改外部状态",
+        "details": item.details,
+    }
+    if item.source is None:
+        data.update(availability="unavailable", unavailable_reason=LEGACY_SOURCE_REASON)
+    elif availability is not None:
+        data["availability"] = availability
+    return data
+
+
+def public_review(review: PendingReview, availability: dict[str, str] | None = None) -> dict:
+    if isinstance(review, UserInputReview):
+        return {"kind": "user_input", "question": review.question}
+    items = [public_tool_item(item, availability[item.id] if availability is not None else None)
+             for item in review.items]
+    return {"kind": "tool", "title": "确认外部操作",
+            "description": "此操作可能影响外部数据，请确认后继续。", "items": items}

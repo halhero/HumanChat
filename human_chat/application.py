@@ -12,7 +12,7 @@ from pydantic import BaseModel
 from langgraph.runtime import RunControl
 from langgraph.types import Command
 
-from human_chat.character import load_character
+from human_chat.character import Character, load_character
 from human_chat.checkpointing import CheckpointerResource, open_checkpointer
 from human_chat.config import Settings
 from human_chat.graph import build_graph
@@ -22,13 +22,13 @@ from human_chat.logging_config import get_logger
 from human_chat.memory.context import MemoryContextBuilder
 from human_chat.memory.formation import MemoryFormation
 from human_chat.memory.jobs import MemoryJobs, MemoryWorker
-from human_chat.memory.request import recent_history_before
+from human_chat.history import select_recent_turns
 from human_chat.memory.resources import (
     MemoryResource,
     memory_sidecar_path,
     open_memory_resource,
 )
-from human_chat.messages import SourceBatch, SourceMessage, history_sources, new_source
+from human_chat.messages import SourceBatch, SourceMessage, history_sources, message_text, new_source
 from human_chat.session_models import SessionRecord, now_local
 from human_chat.session_repository import SessionRepository
 from human_chat.storage import create_session_repository
@@ -114,8 +114,7 @@ class HumanChatApplication:
         path = memory_sidecar_path(self._settings.memory_path, "jobs")
         self._memory_jobs = MemoryJobs(path if self._checkpoint.persistent else None)
         self._memory_worker = MemoryWorker(self._memory_jobs, formation, self._memory.service,
-                                           self._load_memory_source,
-                                           enabled=self._settings.memory_extraction_enabled)
+                                           self._load_memory_source)
         self._recover_pending_memory_sources()
         self._memory_worker.start()
 
@@ -153,7 +152,7 @@ class HumanChatApplication:
                 self._memory_jobs.clear_pending(pending["source_id"])
 
     def _register_pending_memory_source(self, session, source):
-        if self._memory_jobs is None or not self._settings.memory_extraction_enabled:
+        if self._memory_jobs is None:
             return
         self._memory_jobs.register_pending(
             user_id=source.user_id,
@@ -163,7 +162,7 @@ class HumanChatApplication:
         )
 
     def _enqueue_memory_source(self, session, snapshot):
-        if self._memory_jobs is None or not self._settings.memory_extraction_enabled or not snapshot.values:
+        if not snapshot.values:
             return
         source_data = snapshot.values.get("input_source")
         checkpoint_id = snapshot.config["configurable"].get("checkpoint_id")
@@ -183,10 +182,8 @@ class HumanChatApplication:
         source = SourceMessage.model_validate(snapshot.values.get("input_source"))
         if source.id != job["source_id"] or source.user_id != job["user_id"]:
             raise ValueError("Memory job source does not match its checkpoint")
-        previous = recent_history_before(
-            messages,
-            source.id,
-            self._settings.memory_history_tokens,
+        previous = select_recent_turns(
+            messages, self._settings.memory_history_tokens, before_id=source.id,
         )
         context = history_sources(
             previous,
@@ -253,10 +250,7 @@ class HumanChatApplication:
         )
 
     def list_sessions(self, limit: int = 20) -> list[SessionRecord]:
-        return [
-            self._synchronize_session_recovery(session)
-            for session in self._sessions.list_recent(limit=limit)
-        ]
+        return self._sessions.list_recent(limit=limit)
 
     def get_session_with_messages(
         self,
@@ -275,7 +269,7 @@ class HumanChatApplication:
                 role = "assistant"
             else:
                 continue
-            content = _message_text(message)
+            content = message_text(message)
             if content:
                 public_messages.append(
                     ChatMessage(
@@ -410,13 +404,15 @@ class HumanChatApplication:
                 if mode == "values" and isinstance(data, dict):
                     latest_state = data
                 yield mode, data
-            snapshot = self._graph.get_state(self._graph_config(session.thread_id))
-            self._enqueue_memory_source(session, snapshot)
+            if self._memory_jobs is not None:
+                snapshot = self._graph.get_state(self._graph_config(session.thread_id))
+                self._enqueue_memory_source(session, snapshot)
         except Exception:
-            snapshot = self._graph.get_state(self._graph_config(session.thread_id))
-            source_data = snapshot.values.get("input_source") if snapshot.values else None
-            if self._memory_jobs is not None and source_data:
-                self._memory_jobs.clear_pending(source_data["id"])
+            if self._memory_jobs is not None:
+                snapshot = self._graph.get_state(self._graph_config(session.thread_id))
+                source_data = snapshot.values.get("input_source") if snapshot.values else None
+                if source_data:
+                    self._memory_jobs.clear_pending(source_data["id"])
             raise
         finally:
             if latest_state:
@@ -478,13 +474,15 @@ class HumanChatApplication:
 def open_human_chat_application(
     settings: Settings,
     *,
+    character: Character | None = None,
     session_repository: SessionRepository | None = None,
     checkpoint_backend: str | None = None,
 ) -> Iterator[HumanChatApplication]:
     """Open every process-scoped resource in dependency order."""
 
     repository = session_repository or create_session_repository(settings)
-    character = load_character(settings.character_path)
+    if character is None:
+        character = load_character(settings.character_path)
     embeddings = create_embeddings(settings)
     with (
         open_checkpointer(settings, backend=checkpoint_backend) as checkpoint,
@@ -519,24 +517,6 @@ def open_human_chat_application(
             yield application
         finally:
             application.close_memory_worker()
-
-
-def _message_text(message) -> str:
-    content = getattr(message, "content", "")
-    if isinstance(content, str):
-        return content.strip()
-    if not isinstance(content, list):
-        return str(content).strip()
-
-    parts = []
-    for block in content:
-        if isinstance(block, str):
-            parts.append(block)
-        elif isinstance(block, dict) and block.get("text") is not None:
-            parts.append(str(block["text"]))
-        elif getattr(block, "text", None) is not None:
-            parts.append(str(block.text))
-    return "".join(parts).strip()
 
 
 def _session_title(question: str, max_length: int = 48) -> str:

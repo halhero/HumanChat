@@ -36,9 +36,9 @@ def create_api(settings: Settings | None = None, *, env_path: Path | None = None
         state.human_chat_application = state.conversation_service = None
         state.active_preferences = None
         with ExitStack() as resources:
-            def start(settings):
+            def start(settings, character):
                 with ExitStack() as opening:
-                    human_chat = opening.enter_context(open_human_chat_application(settings))
+                    human_chat = opening.enter_context(open_human_chat_application(settings, character=character))
                     conversations = ConversationService(human_chat)
                     resources.enter_context(opening.pop_all())
                 state.settings = settings

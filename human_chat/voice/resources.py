@@ -27,7 +27,6 @@ class VoiceResource:
     stt: SpeechToTextService | None
     tts: TextToSpeechService | None
     character: Character
-    tts_process_owned: bool
 
 
 @contextmanager
@@ -48,7 +47,6 @@ def open_voice_resource(
             stt=stt,
             tts=tts,
             character=character,
-            tts_process_owned=owned_process is not None,
         )
     finally:
         if owned_process is not None:

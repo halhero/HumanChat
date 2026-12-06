@@ -110,10 +110,9 @@ class MemoryJobs:
 
 
 class MemoryWorker:
-    def __init__(self, jobs, formation, service, load_source, *, enabled=True):
+    def __init__(self, jobs, formation, service, load_source):
         self.jobs, self.formation, self.service = jobs, formation, service
         self.load_source = load_source
-        self.enabled = enabled
         self._wake, self._stop = Event(), Event()
         self._thread = None
 
@@ -125,8 +124,6 @@ class MemoryWorker:
         self._wake.set()
 
     def process_one(self):
-        if not self.enabled:
-            return False
         job = self.jobs.next()
         if job is None:
             return False
