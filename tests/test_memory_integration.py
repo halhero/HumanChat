@@ -3,7 +3,7 @@ from fastapi.testclient import TestClient
 import human_chat.graph as graph_module
 from human_chat.api.app import create_api
 from tests.application_settings import isolated_settings
-from tests.test_graph import FakeChatModel
+from tests.model_fakes import FakeChatModel
 
 
 def test_manual_memory_routes_are_not_exposed(monkeypatch, tmp_path):

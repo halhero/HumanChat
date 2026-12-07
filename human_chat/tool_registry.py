@@ -1,3 +1,5 @@
+"""Live business tool registrations, policies and source availability."""
+
 from dataclasses import dataclass
 from threading import Lock
 from typing import Any
@@ -39,7 +41,7 @@ class ToolRegistry:
         self._lock = Lock()
         self._registrations: list[RegisteredTool] = []
         self._by_name: dict[str, RegisteredTool] = {}
-        self._discovering: set[str] = set()
+        self._pending_sources: set[str] = set()
         self.register_many(registrations)
 
     def register_many(self, registrations) -> int:
@@ -81,20 +83,20 @@ class ToolRegistry:
         with self._lock:
             return name in self._by_name
 
-    def start_discovery(self, sources) -> None:
+    def mark_sources_pending(self, sources) -> None:
         with self._lock:
-            self._discovering.update(sources)
+            self._pending_sources.update(sources)
 
-    def finish_discovery(self, source: str) -> None:
+    def clear_pending_source(self, source: str) -> None:
         with self._lock:
-            self._discovering.discard(source)
+            self._pending_sources.discard(source)
 
     def availability(self, name: str, source: str) -> str:
         with self._lock:
             entry = self._by_name.get(name)
             if entry is not None and entry.source == source:
                 return "ready"
-            return "recovering" if source in self._discovering else "unavailable"
+            return "recovering" if source in self._pending_sources else "unavailable"
 
     def get_tool(self, name: str) -> Any:
         return self.get_registration(name).tool

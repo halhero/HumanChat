@@ -1,4 +1,5 @@
 import json
+from unittest.mock import Mock
 
 from human_chat.config import Settings
 from human_chat.memory.formation import (
@@ -15,7 +16,7 @@ from human_chat.memory.repository import SqliteMemoryRepository
 from human_chat.memory.retrieval import MemoryRetriever, RecallResult
 from human_chat.memory.service import LongTermMemoryService
 from human_chat.messages import SourceBatch, new_source
-from tests.test_memory_maintenance import operation
+from tests.memory_fixtures import operation
 
 
 class ScriptedModel:
@@ -53,7 +54,8 @@ def test_untrusted_quote_and_nonasserted_claims_are_not_grounded():
         base.model_copy(update={"subject_kind": "other"}),
     ]).model_dump()])
     service = type("Service", (), {"user_id": "default"})()
-    grounded, diagnostics = MemoryFormation(service, model, Settings()).extract(SourceBatch(user_id="default", new_messages=[source]))
+    formation = MemoryFormation(service, model, Settings(), Mock(spec=MemoryRetriever))
+    grounded, diagnostics = formation.extract(SourceBatch(user_id="default", new_messages=[source]))
     assert len(grounded) == 1 and len(diagnostics) == 3
     assert grounded[0].claim.assertion.subject == "user:default"
 

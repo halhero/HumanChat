@@ -1,6 +1,6 @@
 from types import SimpleNamespace
 
-from human_chat.tool_provider import RegisteredTool, ToolPolicy, ToolRegistry
+from human_chat.tool_registry import RegisteredTool, ToolPolicy, ToolRegistry
 from human_chat.tool_search import ToolSearch
 
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-from typing import TYPE_CHECKING, AsyncIterator, Literal
+from typing import AsyncIterator, Literal
 from uuid import uuid4
 
 from langgraph.errors import GraphDrained
@@ -17,6 +17,8 @@ from human_chat.conversation.models import (
     ConversationStream,
     ConversationTurn,
     PendingReview,
+    ItemizedReviewRequest,
+    ReviewDecisionRequest,
     ReviewDecisionError,
     SessionBusyError,
     SessionNotFoundError,
@@ -35,11 +37,8 @@ from human_chat.conversation.protocol import (
     public_tool_item,
 )
 from human_chat.logging_config import get_logger
-from human_chat.session_models import now_local
+from human_chat.session_models import SessionRecord, now_local
 from human_chat.tool_review import LEGACY_SOURCE_REASON, TOOL_UNAVAILABLE
-
-if TYPE_CHECKING:
-    from human_chat.api.models import ItemizedReviewRequest, ReviewDecisionRequest
 
 
 logger = get_logger(__name__)
@@ -66,7 +65,7 @@ class ConversationService:
         question: str,
     ) -> ConversationStream:
         try:
-            await asyncio.to_thread(self._application.get_session, session_id)
+            session = await asyncio.to_thread(self._application.get_session, session_id)
         except (FileNotFoundError, ValueError) as exc:
             raise SessionNotFoundError("会话不存在。") from exc
 
@@ -75,7 +74,7 @@ class ConversationService:
             raise ValueError("问题不能为空。")
 
         async with self._lock:
-            await self._recover_session_review(session_id)
+            await self._recover_session_review(session)
             if session_id in self._active_sessions:
                 raise SessionBusyError("该会话已有一轮对话正在进行。")
             turn = ConversationTurn(
@@ -112,12 +111,12 @@ class ConversationService:
     @staticmethod
     def _resume_value(pending_review: PendingReview, request: ReviewDecisionRequest | ItemizedReviewRequest,
                       availability: dict[str, str]) -> dict:
-        if hasattr(request, "items") and not isinstance(pending_review, ToolReview):
+        if isinstance(request, ItemizedReviewRequest) and not isinstance(pending_review, ToolReview):
             raise ReviewDecisionError("逐项决定只适用于工具确认。")
         if isinstance(pending_review, ToolReview):
             ids = [item.id for item in pending_review.items]
             rejection = "用户拒绝执行该工具调用，不要重试同一操作。"
-            if hasattr(request, "items"):
+            if isinstance(request, ItemizedReviewRequest):
                 choices = {item.id: item.decision for item in request.items}
                 if len(request.items) != len(ids) or len(choices) != len(ids) or choices.keys() != set(ids):
                     raise ReviewDecisionError("逐项决定与当前待审工具不匹配。")
@@ -214,11 +213,11 @@ class ConversationService:
 
     async def get_session_turn(self, session_id: str) -> TurnSnapshot | None:
         try:
-            await asyncio.to_thread(self._application.get_session, session_id)
+            session = await asyncio.to_thread(self._application.get_session, session_id)
         except (FileNotFoundError, ValueError) as exc:
             raise SessionNotFoundError("会话不存在。") from exc
         async with self._lock:
-            await self._recover_session_review(session_id)
+            await self._recover_session_review(session)
             turn_id = self._active_sessions.get(session_id)
             if turn_id is None:
                 return None
@@ -239,13 +238,14 @@ class ConversationService:
             review=payload,
         )
 
-    async def _recover_session_review(self, session_id: str) -> None:
+    async def _recover_session_review(self, session: SessionRecord) -> None:
         # Called under the service lock: HTTP requests cannot concurrently recover
         # two turn ids for the same checkpoint or bypass an existing approval.
+        session_id = session.id
         if session_id in self._active_sessions:
             return
         payload = await asyncio.to_thread(
-            self._application.get_pending_review, session_id
+            self._application.get_pending_review, session
         )
         if payload is None:
             return

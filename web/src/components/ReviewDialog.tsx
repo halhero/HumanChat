@@ -163,8 +163,6 @@ function CurrentTool({ item, turnId, submitting, listen, choose }: {
 }) {
   const decided = useRef(false);
   const [feedback, setFeedback] = useState("");
-  // A failed HTTP submission leaves this same item visible for a manual decision.
-  useEffect(() => { if (!submitting) decided.current = false; }, [submitting]);
   const decide = (decision: "approve" | "reject") => {
     if (decided.current || submitting || (decision === "approve" && item.availability === "recovering")) return;
     decided.current = true;

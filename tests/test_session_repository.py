@@ -3,7 +3,7 @@ import json
 import pytest
 
 from human_chat.session_models import SessionRecord, now_local
-from human_chat.storage.json_session_repository import JsonSessionRepository
+from human_chat.session_repository import JsonSessionRepository
 
 
 def test_create_uses_unique_ids_and_persists_records(tmp_path):
@@ -30,7 +30,7 @@ def test_save_does_not_mutate_caller_record(tmp_path):
     assert repository.load(updated.id).message_count == 4
 
 
-def test_load_migrates_legacy_session_metadata(tmp_path):
+def test_load_supplies_defaults_for_legacy_metadata(tmp_path):
     legacy_id = "20260728_120000"
     (tmp_path / f"{legacy_id}.json").write_text(
         json.dumps(

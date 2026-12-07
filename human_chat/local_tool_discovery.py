@@ -9,7 +9,7 @@ from langchain_core.tools import BaseTool
 
 from human_chat import local_tools
 from human_chat.logging_config import get_logger
-from human_chat.tool_provider import RegisteredTool, ToolPolicy
+from human_chat.tool_registry import RegisteredTool, ToolPolicy
 
 
 logger = get_logger(__name__)

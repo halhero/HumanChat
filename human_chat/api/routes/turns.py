@@ -6,19 +6,18 @@ from human_chat.api.dependencies import ConversationServiceDependency
 from human_chat.api.errors import ApiError
 from human_chat.api.models import (
     CancelTurnResponse,
-    ItemizedReviewRequest,
-    ReviewDecisionRequest,
     StartTurnRequest,
     TurnStatusResponse,
 )
 from human_chat.api.sse import conversation_stream_response
+from human_chat.conversation.models import ItemizedReviewRequest, ReviewDecisionRequest
 from human_chat.conversation import (
     ReviewDecisionError,
     SessionBusyError,
     SessionNotFoundError,
     TurnNotFoundError,
+    TurnSnapshot,
     TurnStateError,
-    TurnStatus,
 )
 
 
@@ -29,19 +28,11 @@ router = APIRouter(tags=["turns"])
 async def get_session_turn(
     session_id: str,
     conversations: ConversationServiceDependency,
-) -> TurnStatusResponse | None:
+) -> TurnSnapshot | None:
     try:
-        turn = await conversations.get_session_turn(session_id)
+        return await conversations.get_session_turn(session_id)
     except SessionNotFoundError as exc:
         raise ApiError(404, "session_not_found", str(exc)) from exc
-    if turn is None:
-        return None
-    return TurnStatusResponse(
-        id=turn.id,
-        session_id=turn.session_id,
-        status=turn.status,
-        review=turn.review,
-    )
 
 
 @router.post("/sessions/{session_id}/turns")
@@ -64,17 +55,11 @@ async def start_turn(
 async def get_turn(
     turn_id: str,
     conversations: ConversationServiceDependency,
-) -> TurnStatusResponse:
+) -> TurnSnapshot:
     try:
-        turn = await conversations.get_turn(turn_id)
+        return await conversations.get_turn(turn_id)
     except TurnNotFoundError as exc:
         raise ApiError(404, "turn_not_found", str(exc)) from exc
-    return TurnStatusResponse(
-        id=turn.id,
-        session_id=turn.session_id,
-        status=turn.status,
-        review=turn.review,
-    )
 
 
 @router.post("/turns/{turn_id}/decision")
@@ -109,6 +94,4 @@ async def cancel_turn(
         raise ApiError(404, "turn_not_found", str(exc)) from exc
     except TurnStateError as exc:
         raise ApiError(409, "turn_already_finished", str(exc)) from exc
-    if turn_status not in {TurnStatus.CANCELLING, TurnStatus.CANCELLED}:
-        raise ApiError(409, "turn_not_cancellable", "该对话无法取消。")
     return CancelTurnResponse(id=turn_id, status=turn_status)

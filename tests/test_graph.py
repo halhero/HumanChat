@@ -15,11 +15,12 @@ import human_chat.application as application_module
 import human_chat.graph as graph_module
 import human_chat.mcp_provider as mcp
 from human_chat.application import HumanChatApplication, open_human_chat_application
-from human_chat.api.models import ItemizedReviewRequest, ReviewDecisionRequest
 from human_chat.character import Character, CharacterTtsConfig
 from human_chat.config import Settings
 from human_chat.conversation import ConversationService
-from human_chat.conversation.models import PendingToolCall, ToolReview, UserInputReview, ReviewDecisionError
+from human_chat.conversation.models import (
+    ItemizedReviewRequest, PendingToolCall, ReviewDecisionError, ReviewDecisionRequest, ToolReview, UserInputReview,
+)
 from human_chat.memory.context import (
     Applicability,
     ContextAssessment,
@@ -34,71 +35,19 @@ from human_chat.memory.repository import LangGraphMemoryRepository
 from human_chat.memory.retrieval import MemoryRetriever, RecallResult, RecalledMemory
 from human_chat.memory.service import LongTermMemoryService
 from human_chat.messages import new_source
-from human_chat.request_understanding import TriageDecision
-from human_chat.tool_provider import RegisteredTool, ToolPolicy, ToolRegistry
+from human_chat.execution import ExecutionPlan, InitialPlanningResult, ReplanDecision
+from human_chat.request_understanding import MemoryTriageDecision, TriageDecision
+from human_chat.tool_registry import RegisteredTool, ToolPolicy, ToolRegistry
 from human_chat.tool_search import ToolSearch
 from tests.application_settings import isolated_settings
-from tests.test_memory_context import AssessmentModel
-from tests.test_memory_maintenance import operation
-
-
-class FakeChatModel:
-    def __init__(self, responses, understanding_responses=None):
-        self._responses = list(responses)
-        self._understanding_responses = list(understanding_responses or [])
-        self.calls = []
-        self.understanding_calls = []
-        self.bound_tools = []
-        self.visible_tools = []
-
-    def bind(self, **kwargs):
-        return self
-
-    def bind_tools(self, tools, **kwargs):
-        self.bound_tools = list(tools)
-        self.visible_tools.append([t.name for t in tools])
-        return self
-
-    def invoke(self, messages, config=None, **kwargs):
-        self.calls.append(list(messages))
-        return self._responses.pop(0)
-
-    def with_structured_output(self, schema, *, method=None):
-        parent = self
-
-        class StructuredModel:
-            def invoke(self, messages, **kwargs):
-                parent.understanding_calls.append(list(messages))
-                if parent._understanding_responses:
-                    result = parent._understanding_responses.pop(0)
-                    if isinstance(result, Exception):
-                        raise result
-                    return result
-                payload = json.loads(messages[-1].content)
-                if schema is TriageDecision:
-                    return {
-                        "outcome": "resolved",
-                        "resolved_request": payload["current_user_input"],
-                        "execution_mode": "react",
-                    }
-                raise AssertionError("unexpected structured model call")
-
-        return StructuredModel()
+from tests.model_fakes import AssessmentModel, FakeChatModel, discover, stub_embeddings
+from tests.memory_fixtures import operation
 
 
 @tool("lookup_context")
 def lookup_context(value: str) -> str:
     """Return test project context."""
     return f"context:{value}"
-
-
-def discover(query="lookup", call_id="discover"):
-    return AIMessage(content="", tool_calls=[{"name": "search_tools", "id": call_id, "args": {"query": query}}])
-
-
-def stub_embeddings(monkeypatch):
-    monkeypatch.setattr(application_module, "create_embeddings",
-                        lambda settings: SimpleNamespace(embed_documents=lambda texts: [[1.0]] * len(texts)))
 
 
 def _build_test_graph(
@@ -252,7 +201,7 @@ def test_running_conversation_uses_late_mcp_tool_before_slow_server_finishes(mon
             results = {m.tool_call_id: m for m in model.calls[5] if isinstance(m, ToolMessage)}
             assert results["B"].status == results["C"].status == "error"
             assert "docs_write" in model.visible_tools[6]
-            replan = json.loads(model.understanding_calls[-1][-1].content)
+            replan = json.loads(next(msgs for schema, msgs in model.structured_calls if schema is ReplanDecision)[-1].content)
             assert "docs_write" in {t["name"] for t in replan["tool_capabilities"]}
             assert not slow_cancelled.is_set()
             await service.shutdown()
@@ -314,7 +263,7 @@ def test_resolved_request_drives_recall_and_agent_without_replacing_original(mon
     context_builder = CapturingContextBuilder()
     model = FakeChatModel(
         [AIMessage(content="继续处理")],
-        understanding_responses=[{
+        structured_responses=[{
             "outcome": "resolved",
             "resolved_request": "继续整理 HumanChat 的 checkpoint 恢复流程。",
             "execution_mode": "react",
@@ -368,7 +317,7 @@ def test_memory_assisted_understanding_keeps_triage_data_local(monkeypatch):
     context_builder = CapturingContextBuilder()
     model = FakeChatModel(
         [AIMessage(content="继续处理")],
-        understanding_responses=[
+        structured_responses=[
             {
                 "outcome": "search_memory",
                 "memory_query": "HumanChat 项目当前阶段",
@@ -394,9 +343,9 @@ def test_memory_assisted_understanding_keeps_triage_data_local(monkeypatch):
         {"purpose": "triage", "limit": 5},
     )]
     assert context_builder.calls[0][0] == "继续完善 HumanChat 的请求理解流程。"
-    assert len(model.understanding_calls) == 2
+    assert [schema for schema, _ in model.structured_calls] == [TriageDecision, MemoryTriageDecision]
     assert all("用 zh 撰写面向用户的 clarification_question" in call[0].content
-               for call in model.understanding_calls)
+               for _, call in model.structured_calls)
     assert "memory_query" not in result
     assert "memory_candidates" not in result
     assert result["messages"][0].content == "继续上次的 HumanChat 项目"
@@ -409,7 +358,7 @@ def test_clarification_is_committed_without_memory_agent_or_tools(monkeypatch):
 
     model = FakeChatModel(
         [],
-        understanding_responses=[{
+        structured_responses=[{
             "outcome": "clarify",
             "clarification_question": "你希望把哪份内容发送给哪位接收者？",
         }],
@@ -428,8 +377,8 @@ def test_clarification_is_committed_without_memory_agent_or_tools(monkeypatch):
         "你希望把哪份内容发送给哪位接收者？",
     ]
     assert model.calls == []
-    assert len(model.understanding_calls) == 1
-    assert "用 zh 撰写面向用户的 clarification_question" in model.understanding_calls[0][0].content
+    assert len(model.structured_calls) == 1
+    assert "用 zh 撰写面向用户的 clarification_question" in model.structured_calls[0][1][0].content
 
 
 def test_request_understanding_failure_stops_before_context_and_agent(monkeypatch):
@@ -439,7 +388,7 @@ def test_request_understanding_failure_stops_before_context_and_agent(monkeypatc
 
     model = FakeChatModel(
         [],
-        understanding_responses=[{
+        structured_responses=[{
             "outcome": "resolved",
             "resolved_request": "",
             "execution_mode": "react",
@@ -484,7 +433,7 @@ def test_tool_result_stays_in_same_model_conversation(monkeypatch):
     assert "lookup_context" in model.visible_tools[1]
     assert "tool_messages" not in result
     assert not any(isinstance(message, ToolMessage) for message in result["messages"])
-    assert len(model.understanding_calls) == 1
+    assert len(model.structured_calls) == 1
 
 
 def test_parallel_searches_merge_visible_names_and_keep_errors_paired(monkeypatch):
@@ -519,7 +468,7 @@ def test_guess_of_protected_name_neither_interrupts_nor_executes(monkeypatch):
 
 
 def test_loaded_tool_results_checked_before_next_model_request(monkeypatch):
-    from human_chat.memory.tokens import MemoryBudgetError
+    from human_chat.request_budget import RequestBudgetError
 
     @tool
     def large() -> str:
@@ -529,7 +478,7 @@ def test_loaded_tool_results_checked_before_next_model_request(monkeypatch):
     model = FakeChatModel([discover(), AIMessage(content="", tool_calls=[{"name": "large", "id": "big", "args": {}}])])
     app = _build_test_graph(monkeypatch, model, ToolRegistry([RegisteredTool(large, "test", ToolPolicy(True, False))]),
                             settings=Settings(chat_context_tokens=4000, chat_output_tokens=1000))
-    with pytest.raises(MemoryBudgetError, match="input budget"):
+    with pytest.raises(RequestBudgetError, match="input budget"):
         app.invoke({"question": "read"})
     assert len(model.calls) == 2
 
@@ -594,7 +543,7 @@ def test_plan_execute_runs_ordered_steps_without_leaking_agent_messages(monkeypa
             }]),
             AIMessage(content="计划中的两个步骤已完成。"),
         ],
-        understanding_responses=[
+        structured_responses=[
             {
                 "outcome": "resolved",
                 "resolved_request": "读取配置并整理结果。",
@@ -619,8 +568,8 @@ def test_plan_execute_runs_ordered_steps_without_leaking_agent_messages(monkeypa
         "已整理配置摘要。",
     ]
     assert len(model.calls) == 3
-    assert len(model.understanding_calls) == 2
-    assert "tool_capabilities" not in json.loads(model.understanding_calls[1][-1].content)
+    assert len(model.structured_calls) == 2
+    assert "tool_capabilities" not in json.loads(next(msgs for schema, msgs in model.structured_calls if schema is InitialPlanningResult)[-1].content)
     assert not any(isinstance(message, ToolMessage) for message in model.calls[1])
     assert [message.content for message in result["messages"]] == [
         "读取配置并整理",
@@ -643,11 +592,11 @@ def test_capability_queries_filter_hints_and_replan_scope(monkeypatch, outcome):
     ])
     app = _build_test_graph(monkeypatch, model, ToolRegistry([RegisteredTool(lookup_context, "test", ToolPolicy(True, False))]))
     result = app.invoke({"question": "读取"})
-    searches = json.loads(model.understanding_calls[2][-1].content)["capability_results"]
+    searches = json.loads(next(msgs for schema, msgs in model.structured_calls if schema is ExecutionPlan)[-1].content)["capability_results"]
     assert [s["query"] for s in searches] == ["读取", "查找"]
-    assert len(model.understanding_calls) == 4
+    assert len(model.structured_calls) == 4
     # Inspect the actual planner, step and replanner inputs, not just graph state.
-    for messages in [*model.understanding_calls[1:], *model.calls[:-1]]:
+    for messages in [*(msgs for schema, msgs in model.structured_calls if schema is not TriageDecision), *model.calls[:-1]]:
         records = json.loads(messages[-1].content)["memory_context"]
         assert len(records) == 1
         assert "用户希望理解修改原因" in records[0]["text"]
@@ -658,16 +607,16 @@ def test_capability_queries_filter_hints_and_replan_scope(monkeypatch, outcome):
 
 
 def test_enlarged_planning_payload_fails_before_second_llm_call(monkeypatch):
-    from human_chat.memory.tokens import MemoryBudgetError
+    from human_chat.request_budget import RequestBudgetError
 
     model = FakeChatModel([], [
         {"outcome": "resolved", "resolved_request": "test", "execution_mode": "plan_execute"},
         {"queries": ["specific capability " * 4000]},
     ])
     app = _build_test_graph(monkeypatch, model, settings=Settings(chat_context_tokens=5000, chat_output_tokens=1000))
-    with pytest.raises(MemoryBudgetError, match="input budget"):
+    with pytest.raises(RequestBudgetError, match="input budget"):
         app.invoke({"question": "test"})
-    assert len(model.understanding_calls) == 2
+    assert len(model.structured_calls) == 2
 
 
 def test_plan_review_after_uses_replan_finish_without_rewriting_history(monkeypatch):
@@ -686,7 +635,7 @@ def test_plan_review_after_uses_replan_finish_without_rewriting_history(monkeypa
             }]),
             AIMessage(content="已根据状态结束计划。"),
         ],
-        understanding_responses=[
+        structured_responses=[
             {
                 "outcome": "resolved",
                 "resolved_request": "检查状态后决定是否继续。",
@@ -703,7 +652,7 @@ def test_plan_review_after_uses_replan_finish_without_rewriting_history(monkeypa
     assert result["plan_end_reason"] == "planner_finished"
     assert len(result["step_history"]) == 1
     assert result["step_history"][0].step.instruction == "检查当前状态"
-    assert len(model.understanding_calls) == 3
+    assert len(model.structured_calls) == 3
 
 
 def test_failed_plan_step_revises_only_remaining_work(monkeypatch):
@@ -733,7 +682,7 @@ def test_failed_plan_step_revises_only_remaining_work(monkeypatch):
             }]),
             AIMessage(content="替代方案已完成任务。"),
         ],
-        understanding_responses=[
+        structured_responses=[
             {
                 "outcome": "resolved",
                 "resolved_request": "完成任务。",
@@ -764,7 +713,7 @@ def test_failed_plan_step_revises_only_remaining_work(monkeypatch):
         "尝试原方案",
         "改用替代方案",
     ]
-    replan_payload = json.loads(model.understanding_calls[2][-1].content)
+    replan_payload = json.loads(next(msgs for schema, msgs in model.structured_calls if schema is ReplanDecision)[-1].content)
     assert replan_payload["resolved_request"] == "完成任务。"
     assert "memory_context" in replan_payload
     assert "tool_capabilities" in replan_payload
@@ -787,7 +736,7 @@ def test_blocked_plan_step_ends_without_replan(monkeypatch):
             }]),
             AIMessage(content="任务因外部条件阻塞。"),
         ],
-        understanding_responses=[
+        structured_responses=[
             {
                 "outcome": "resolved",
                 "resolved_request": "完成需要外部条件的任务。",
@@ -802,7 +751,7 @@ def test_blocked_plan_step_ends_without_replan(monkeypatch):
 
     assert result["plan_end_reason"] == "blocked"
     assert result["step_history"][0].result.status == "blocked"
-    assert len(model.understanding_calls) == 2
+    assert len(model.structured_calls) == 2
 
 
 def test_plan_step_tool_limit_becomes_failed_result(monkeypatch):
@@ -820,7 +769,7 @@ def test_plan_step_tool_limit_becomes_failed_result(monkeypatch):
             AIMessage(content="", tool_calls=requested_tools),
             AIMessage(content="工具额度不足，已结束。"),
         ],
-        understanding_responses=[
+        structured_responses=[
             {
                 "outcome": "resolved",
                 "resolved_request": "查询多项上下文。",
@@ -866,7 +815,7 @@ def test_plan_hard_limit_stops_before_another_step(monkeypatch):
             }]),
             AIMessage(content="已达本轮执行上限。"),
         ],
-        understanding_responses=[
+        structured_responses=[
             {
                 "outcome": "resolved",
                 "resolved_request": "执行受限任务。",
@@ -967,13 +916,14 @@ def test_completed_turn_enqueues_known_source_without_converting_history(monkeyp
     assert enqueued[0]["source_id"] == source.id
 
 
-def test_session_listing_does_not_check_checkpoint_or_rewrite_metadata(tmp_path, monkeypatch):
+def test_session_metadata_reads_do_not_check_checkpoint_or_rewrite_metadata(tmp_path, monkeypatch):
     with open_human_chat_application(isolated_settings(tmp_path)) as app:
         first = app.create_session()
         second = app.create_session()
-        monkeypatch.setattr(type(app._checkpoint), "has_thread",
+        monkeypatch.setattr(app._checkpoint.saver, "get_tuple",
                             lambda *_: pytest.fail("listing queried the checkpoint"))
         monkeypatch.setattr(app._sessions, "save", lambda *_: pytest.fail("listing wrote metadata"))
+        assert app.get_session(first.id) == first
         assert len(app.list_sessions(limit=1)) == 1
         assert {s.id for s in app.list_sessions()} == {first.id, second.id}
 
@@ -981,7 +931,7 @@ def test_session_listing_does_not_check_checkpoint_or_rewrite_metadata(tmp_path,
 @pytest.mark.parametrize("fail", [False, True])
 def test_disabled_extraction_does_not_read_graph_state_at_turn_end(tmp_path, monkeypatch, fail):
     model = FakeChatModel([AIMessage(content="reply")],
-                          understanding_responses=[ValueError("triage failed")] if fail else [])
+                          structured_responses=[ValueError("triage failed")] if fail else [])
     monkeypatch.setattr(graph_module, "create_chat_model", lambda settings: model)
     with open_human_chat_application(isolated_settings(tmp_path)) as app:
         session = app.create_session()
@@ -1007,13 +957,13 @@ def test_startup_does_not_scan_session_repository(monkeypatch, tmp_path):
     settings = Settings(
         openai_api_key="validation-placeholder",
         memory_path=tmp_path / "memory.sqlite",
+        checkpoint_backend="memory",
         memory_semantic_enabled=False,
     )
 
     with open_human_chat_application(
         settings,
         session_repository=NoScanRepository(),
-        checkpoint_backend="memory",
     ):
         pass
 
@@ -1048,7 +998,7 @@ def test_startup_recovers_only_registered_pending_source(tmp_path):
 
     assert requested == ["thread-1"]
     assert application._memory_jobs.pending_sources() == []
-    assert application._memory_jobs.next()["source_id"] == source.id
+    assert application._memory_jobs.get_next_due_job()["source_id"] == source.id
     application._memory_jobs.close()
 
 
@@ -1105,7 +1055,7 @@ def test_memory_background_does_not_hold_turn_and_survives_restart(monkeypatch, 
         with open_human_chat_application(settings) as application:
             recovered = ConversationService(application)
             assert application._memory.retriever.has_documents()
-            assert application._memory_jobs.next() is None
+            assert application._memory_jobs.get_next_due_job() is None
             assert await recovered.get_session_turn(session.id) is None
             await recovered.shutdown()
 
@@ -1138,7 +1088,7 @@ def test_cancelled_tool_review_does_not_return_from_checkpoint(monkeypatch, tmp_
             events = [event async for event in service.iter_events(stream)]
             assert events[-1].type == "review.required" and events[-1].data["kind"] == "tool"
             assert await service.cancel_turn(stream.turn_id) == "cancelled"
-            assert application.get_pending_review(session.id) is None
+            assert application.get_pending_review(session) is None
             assert application._memory_jobs.pending_sources() == []
             assert not application._memory.retriever.has_documents()
             assert application.get_session_with_messages(session.id)[1] == []
@@ -1404,7 +1354,7 @@ def test_ask_user_resumes_same_executor_once(monkeypatch, tmp_path, mode, choice
             }])] if planned else []),
             AIMessage(content=ending),
         ],
-        understanding_responses=[
+        structured_responses=[
             {
                 "outcome": "resolved",
                 "resolved_request": "获取名称后完成处理。",

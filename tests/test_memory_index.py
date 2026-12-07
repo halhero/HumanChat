@@ -4,7 +4,7 @@ from human_chat.memory.index_store import SqliteMemoryIndexStore
 from human_chat.memory.models import Assertion
 from human_chat.memory.repository import SqliteMemoryRepository
 from human_chat.memory.service import LongTermMemoryService
-from tests.test_memory_maintenance import operation, remember
+from tests.memory_fixtures import operation, remember
 
 
 class KeywordEmbeddings(Embeddings):
@@ -48,6 +48,16 @@ def test_search_projection_updates_one_parent_and_survives_reopen(tmp_path):
     assert search.search_lexical("FastAPI", 10, ("current",))[0].parent_id == python.id
     assert search.search_semantic("Python", 10, ("current",))[0].parent_id == python.id
     assert search.search_global_scope(10, ("current",))[0].parent_id == global_rule.id
+
+    writes = []
+    search._db.set_trace_callback(writes.append)
+    search.upsert_item(python)
+    search._db.set_trace_callback(None)
+    assert not any("INTO SEARCH_FTS(" in sql.upper() or "DELETE FROM SEARCH_FTS " in sql.upper() for sql in writes)
+    search._db.execute("DELETE FROM search_fts WHERE rowid=(SELECT row_id FROM search_documents WHERE parent_id=?)",
+                       (python.id,))
+    search.upsert_item(python)
+    assert search.search_lexical("FastAPI", 10, ("current",))[0].parent_id == python.id
 
     assert service.apply(operation("delete-rust", second=2, kind="delete", target=rust)).outcome == "applied"
     assert all(document.parent_id != rust.id for document in search.search_lexical("Rust", 10, ("current",)))

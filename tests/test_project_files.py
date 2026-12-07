@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from human_chat.tools import list_project_files, read_project_file, search_project_text
+from human_chat.local_tools.project_files import list_project_files, read_project_file, search_project_text
 
 
 def test_read_project_file_reads_utf8_text(tmp_path: Path):

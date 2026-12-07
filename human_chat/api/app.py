@@ -18,15 +18,16 @@ from human_chat.api.routes.sessions import router as sessions_router
 from human_chat.api.routes.turns import router as turns_router
 from human_chat.api.routes.voice import router as voice_router
 from human_chat.api.routes.assistant_voice import router as assistant_voice_router
-from human_chat.api.routes.settings import SettingsForm, router as settings_router
+from human_chat.api.routes.settings import router as settings_router
+from human_chat.settings_editor import SettingsEditor
 from human_chat.config import PROJECT_ROOT, Settings
 from human_chat.conversation import ConversationService
 from human_chat.logging_config import setup_logging
 
 
 def create_api(settings: Settings | None = None, *, env_path: Path | None = None) -> FastAPI:
-    form = SettingsForm(env_path or PROJECT_ROOT / ".env", settings)
-    active_settings = form.boot_settings
+    editor = SettingsEditor(env_path or PROJECT_ROOT / ".env", settings)
+    active_settings = editor.boot_settings
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
@@ -59,7 +60,7 @@ def create_api(settings: Settings | None = None, *, env_path: Path | None = None
         lifespan=lifespan,
     )
     application.state.settings = active_settings
-    application.state.settings_form = form
+    application.state.settings_editor = editor
     application.add_middleware(
         CORSMiddleware,
         allow_origins=active_settings.api_cors_origins,

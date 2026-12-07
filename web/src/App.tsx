@@ -53,7 +53,7 @@ export default function App() {
 function Workspace({ snapshot, onSaved }: {snapshot: SettingsSnapshot | null; onSaved: (s: SettingsSnapshot) => void}) {
   const [mode, setMode] = useState<"assistant" | "chat">(snapshot ? "assistant" : "chat");
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [speakerReady, setSpeakerReady] = useState(false);
+  const [realtimeVoiceReady, setRealtimeVoiceReady] = useState(false);
   const [readySession, setReadySession] = useState<string | null>(null);
   const [partial, setPartial] = useState("");
   const speechScripts = useRef(new Map<string,string>());
@@ -90,11 +90,11 @@ function Workspace({ snapshot, onSaved }: {snapshot: SettingsSnapshot | null; on
   const locked = busy || review !== null || voice.recording || voice.transcribing;
 
   useEffect(() => {
-    setSpeakerReady(false);
+    setRealtimeVoiceReady(false);
     if (mode !== "assistant" || settingsOpen) return;
     const c = new AbortController();
-    requestJson<{ready: boolean; enrolled: boolean}>("/voice/speaker/status", { signal: c.signal })
-      .then(s => { if (!c.signal.aborted) setSpeakerReady(s.ready && s.enrolled); })
+    requestJson<{ready: boolean}>("/voice/speaker/status", { signal: c.signal })
+      .then(s => { if (!c.signal.aborted) setRealtimeVoiceReady(s.ready); })
       .catch(e => { if (!c.signal.aborted) setError(errorMessage(e)); });
     return () => c.abort();
   }, [mode, settingsOpen]);
@@ -253,14 +253,6 @@ function Workspace({ snapshot, onSaved }: {snapshot: SettingsSnapshot | null; on
     setError(null);
   };
 
-  const rememberTurn = (turnId: string) => {
-    setCurrentTurnId(turnId);
-  };
-
-  const clearTurn = () => {
-    setCurrentTurnId(null);
-  };
-
   const handleConversationEvent = (event: ConversationEvent) => {
     switch (event.type) {
       case "turn.started":
@@ -304,17 +296,17 @@ function Workspace({ snapshot, onSaved }: {snapshot: SettingsSnapshot | null; on
         setError(String(event.data.message || "本轮对话未能完成。"));
         setReview(null);
         setProgress(null);
-        clearTurn();
+        setCurrentTurnId(null);
         break;
       case "turn.cancelled":
         setReview(null);
         setProgress(null);
-        clearTurn();
+        setCurrentTurnId(null);
         break;
       case "turn.completed":
         setReview(null);
         setProgress(null);
-        clearTurn();
+        setCurrentTurnId(null);
         break;
       default:
         break;
@@ -375,7 +367,7 @@ function Workspace({ snapshot, onSaved }: {snapshot: SettingsSnapshot | null; on
         message,
         (turnId) => {
           opened = true;
-          rememberTurn(turnId);
+          setCurrentTurnId(turnId);
         },
         handleConversationEvent,
         signal,
@@ -412,7 +404,7 @@ function Workspace({ snapshot, onSaved }: {snapshot: SettingsSnapshot | null; on
       resumeTurn(
         turnId,
         decision,
-        (activeTurnId) => rememberTurn(activeTurnId),
+        setCurrentTurnId,
         handleConversationEvent,
         signal,
       ),
@@ -420,7 +412,7 @@ function Workspace({ snapshot, onSaved }: {snapshot: SettingsSnapshot | null; on
     );
   };
 
-  const listeningAllowed = mode === "assistant" && !settingsOpen && speakerReady &&
+  const listeningAllowed = mode === "assistant" && !settingsOpen && realtimeVoiceReady &&
     !!activeSessionId && readySession === activeSessionId && !loadingSessions && !loadingHistory &&
     !busy && !voice.recording && !voice.transcribing && !voice.speakingId && !voice.speechLoadingId;
   useAssistantListening(listeningAllowed && !review, setPartial, text => {

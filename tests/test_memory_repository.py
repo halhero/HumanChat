@@ -23,18 +23,6 @@ def test_sqlite_repository_reads_only_requested_items(tmp_path):
     repository.close()
 
 
-def test_sqlite_repository_deletes_by_item_id(tmp_path):
-    namespace = ("users", "test", "memory")
-    repository = SqliteMemoryRepository(tmp_path / "memory.sqlite")
-    item = MemoryItem(text="待删除")
-    repository.upsert_item(namespace, item)
-
-    assert repository.delete_item(namespace, item.id)
-    assert repository.get_item(namespace, item.id) is None
-    assert not repository.delete_item(namespace, item.id)
-    repository.close()
-
-
 def test_langgraph_repository_stores_and_reads_supplied_ids_only():
     namespace = ("users", "test", "memory")
     store = InMemoryStore()
@@ -45,8 +33,7 @@ def test_langgraph_repository_stores_and_reads_supplied_ids_only():
     repository.upsert_item(namespace, second)
 
     assert store.get(namespace, first.id).value["text"] == "框架记忆一"
-    assert repository.get_items(namespace, [second.id]) == [second]
-    assert repository.delete_item(namespace, first.id)
+    assert repository.get_items(namespace, [second.id, "missing", first.id, second.id]) == [second, first]
 
 
 @pytest.mark.parametrize("backend", ["sqlite", "store"])

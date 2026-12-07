@@ -24,7 +24,6 @@ class ContextAssessment(BaseModel):
 
 @dataclass
 class ContextBundle:
-    id: str
     entries: list
     critical: bool
     required: bool
@@ -85,8 +84,8 @@ class MemoryContextBuilder:
                 continue
             key = decision.bundle or decision.id
             grouped.setdefault(key, []).append((candidate, decision))
-        for key, entries in grouped.items():
-            context.bundles.append(ContextBundle(key, entries,
+        for entries in grouped.values():
+            context.bundles.append(ContextBundle(entries,
                 any(d.decision == "needed" and d.purpose in ("constraint", "guidance") for _, d in entries),
                 any(d.decision == "needed" for _, d in entries)))
         if any(count == 0 for count in counts.values()):

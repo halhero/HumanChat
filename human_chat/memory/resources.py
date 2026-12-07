@@ -30,7 +30,7 @@ def memory_sidecar_path(memory_path: Path, name: str) -> Path:
 
 
 def _embedding_configuration(settings: Settings) -> str:
-    return f"{settings.memory_embedding_base_url or settings.llm_base_url}|{settings.memory_embedding_model}"
+    return f"{settings.effective_embedding_base_url}|{settings.memory_embedding_model}"
 
 
 @contextmanager
@@ -38,9 +38,8 @@ def open_memory_resource(
     settings: Settings,
     *,
     embeddings,
-    backend: str | None = None,
 ) -> Iterator[MemoryResource]:
-    selected_backend = (backend or settings.memory_backend).strip().lower()
+    selected_backend = settings.memory_backend.strip().lower()
     namespace = default_memory_namespace(settings)
     configuration = _embedding_configuration(settings)
 

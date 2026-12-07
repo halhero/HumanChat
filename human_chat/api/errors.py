@@ -7,6 +7,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from human_chat.logging_config import get_logger
+from human_chat.settings_editor import InvalidSettings
 
 
 logger = get_logger(__name__)
@@ -30,6 +31,10 @@ def install_exception_handlers(app: FastAPI) -> None:
             code=exc.code,
             message=exc.message,
         )
+
+    @app.exception_handler(InvalidSettings)
+    async def handle_invalid_settings(request: Request, exc: InvalidSettings):
+        return _error_response(request, status_code=422, code="invalid_settings", message=str(exc))
 
     @app.exception_handler(RequestValidationError)
     async def handle_validation_error(

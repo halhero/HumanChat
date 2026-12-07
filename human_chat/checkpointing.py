@@ -16,17 +16,10 @@ class CheckpointerResource:
     backend: str
     persistent: bool
 
-    def has_thread(self, thread_id: str) -> bool:
-        config = {"configurable": {"thread_id": thread_id}}
-        return self.saver.get_tuple(config) is not None
-
 
 @contextmanager
-def open_checkpointer(
-    settings: Settings,
-    backend: str | None = None,
-) -> Iterator[CheckpointerResource]:
-    selected_backend = (backend or settings.checkpoint_backend).strip().lower()
+def open_checkpointer(settings: Settings) -> Iterator[CheckpointerResource]:
+    selected_backend = settings.checkpoint_backend.strip().lower()
 
     if selected_backend == "memory":
         yield CheckpointerResource(

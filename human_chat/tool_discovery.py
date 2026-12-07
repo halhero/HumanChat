@@ -10,7 +10,7 @@ from langchain.tools import ToolRuntime, tool
 from langchain_core.messages import AIMessage, ToolMessage
 from langgraph.types import Command
 
-from human_chat.memory.request import check_request_budget
+from human_chat.request_budget import check_request_budget
 from human_chat.tool_search import ToolSearch
 from human_chat.tool_review import TOOL_UNAVAILABLE
 

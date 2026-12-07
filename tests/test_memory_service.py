@@ -1,7 +1,7 @@
 from human_chat.memory.index_store import SqliteMemoryIndexStore
 from human_chat.memory.models import MemoryItem
 from human_chat.memory.service import LongTermMemoryService
-from tests.test_memory_maintenance import operation, remember
+from tests.memory_fixtures import operation, remember
 
 TEST_NAMESPACE = ("users", "default", "memory")
 
@@ -21,9 +21,6 @@ class InMemoryRepository:
 
     def upsert_item(self, namespace, item):
         self.items[item.id] = item
-
-    def delete_item(self, namespace, item_id):
-        return self.items.pop(item_id, None) is not None
 
 
 def create_service():

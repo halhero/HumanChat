@@ -30,9 +30,8 @@ from human_chat.memory.resources import (
 )
 from human_chat.messages import SourceBatch, SourceMessage, history_sources, message_text, new_source
 from human_chat.session_models import SessionRecord, now_local
-from human_chat.session_repository import SessionRepository
-from human_chat.storage import create_session_repository
-from human_chat.tool_provider import ToolRegistry
+from human_chat.session_repository import JsonSessionRepository, SessionRepository
+from human_chat.tool_registry import ToolRegistry
 from human_chat.tool_resources import open_tool_registry
 from human_chat.voice import (
     SpeechRecognitionError,
@@ -241,13 +240,10 @@ class HumanChatApplication:
         return service.synthesize(text, voice_config)
 
     def create_session(self) -> SessionRecord:
-        session = self._sessions.create()
-        return self._synchronize_session_recovery(session)
+        return self._sessions.create(checkpoint_backend=self._checkpoint.backend)
 
     def get_session(self, session_id: str) -> SessionRecord:
-        return self._synchronize_session_recovery(
-            self._sessions.load(session_id)
-        )
+        return self._sessions.load(session_id)
 
     def list_sessions(self, limit: int = 20) -> list[SessionRecord]:
         return self._sessions.list_recent(limit=limit)
@@ -257,9 +253,7 @@ class HumanChatApplication:
         session_id: str,
     ) -> tuple[SessionRecord, list[ChatMessage]]:
         session = self.get_session(session_id)
-        snapshot = self._graph.get_state(
-            self._graph_config(session.thread_id)
-        )
+        snapshot = self._read_session_snapshot(session)
         messages = snapshot.values.get("messages", []) if snapshot.values else []
         public_messages = []
         for index, message in enumerate(messages):
@@ -281,10 +275,15 @@ class HumanChatApplication:
                 )
         return session, public_messages
 
-    def get_pending_review(self, session_id: str) -> dict | None:
-        """Recover the review payload from the authoritative Graph checkpoint."""
-        session = self.get_session(session_id)
+    def _read_session_snapshot(self, session: SessionRecord):
         snapshot = self._graph.get_state(self._graph_config(session.thread_id))
+        if session.message_count and not snapshot.values.get("messages"):
+            logger.warning("Session %s has metadata but no checkpoint history.", session.id)
+        return snapshot
+
+    def get_pending_review(self, session: SessionRecord) -> dict | None:
+        """Recover the review payload from the authoritative Graph checkpoint."""
+        snapshot = self._read_session_snapshot(session)
         for pending in snapshot.interrupts:
             if isinstance(pending.value, dict):
                 return {**pending.value, "interrupt_id": pending.id}
@@ -444,31 +443,6 @@ class HumanChatApplication:
         )
         self._sessions.save(updated)
 
-    def _synchronize_session_recovery(
-        self,
-        session: SessionRecord,
-    ) -> SessionRecord:
-        recoverable = (
-            self._checkpoint.persistent
-            and self._checkpoint.has_thread(session.thread_id)
-        )
-        updates = {}
-        if session.checkpoint_backend != self._checkpoint.backend:
-            updates["checkpoint_backend"] = self._checkpoint.backend
-        if session.recoverable != recoverable:
-            updates["recoverable"] = recoverable
-        if not updates:
-            return session
-
-        if session.message_count > 0 and not recoverable:
-            logger.warning(
-                "Session %s has metadata but no recoverable checkpoint state.",
-                session.id,
-            )
-        updated = session.model_copy(update=updates)
-        self._sessions.save(updated)
-        return updated
-
 
 @contextmanager
 def open_human_chat_application(
@@ -476,16 +450,15 @@ def open_human_chat_application(
     *,
     character: Character | None = None,
     session_repository: SessionRepository | None = None,
-    checkpoint_backend: str | None = None,
 ) -> Iterator[HumanChatApplication]:
     """Open every process-scoped resource in dependency order."""
 
-    repository = session_repository or create_session_repository(settings)
+    repository = session_repository or JsonSessionRepository(settings.session_dir)
     if character is None:
         character = load_character(settings.character_path)
     embeddings = create_embeddings(settings)
     with (
-        open_checkpointer(settings, backend=checkpoint_backend) as checkpoint,
+        open_checkpointer(settings) as checkpoint,
         open_memory_resource(settings, embeddings=embeddings if settings.memory_semantic_enabled else None) as memory,
         open_tool_registry(settings) as tool_registry,
         open_voice_resource(settings, character) as voice,

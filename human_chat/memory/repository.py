@@ -6,6 +6,8 @@ from pathlib import Path
 from threading import RLock
 from typing import Protocol
 
+from langgraph.store.base import GetOp
+
 from human_chat.config import Settings
 from human_chat.memory.models import MemoryItem
 
@@ -28,9 +30,6 @@ class MemoryRepository(Protocol):
         ...
 
     def upsert_item(self, namespace: MemoryNamespace, item: MemoryItem) -> None:
-        ...
-
-    def delete_item(self, namespace: MemoryNamespace, item_id: str) -> bool:
         ...
 
 
@@ -86,14 +85,6 @@ class SqliteMemoryRepository:
                 (namespace_key(namespace), item.id, item.version, item.status, item.model_dump_json()),
             )
 
-    def delete_item(self, namespace: MemoryNamespace, item_id: str) -> bool:
-        with self._lock, self._db:
-            cursor = self._db.execute(
-                "DELETE FROM memory_items WHERE namespace=? AND item_id=?",
-                (namespace_key(namespace), item_id),
-            )
-        return cursor.rowcount > 0
-
     def close(self) -> None:
         self._db.close()
 
@@ -109,17 +100,13 @@ class LangGraphMemoryRepository:
         return _memory_item_from_store(stored) if stored else None
 
     def get_items(self, namespace: MemoryNamespace, item_ids: list[str]) -> list[MemoryItem]:
-        items = [self.get_item(namespace, item_id) for item_id in dict.fromkeys(item_ids)]
-        return [item for item in items if item is not None]
+        if not item_ids:
+            return []
+        stored = self.store.batch([GetOp(namespace, key) for key in dict.fromkeys(item_ids)])
+        return [_memory_item_from_store(item) for item in stored if item is not None]
 
     def upsert_item(self, namespace: MemoryNamespace, item: MemoryItem) -> None:
         self.store.put(namespace, item.id, item.model_dump(mode="json"))
-
-    def delete_item(self, namespace: MemoryNamespace, item_id: str) -> bool:
-        if self.store.get(namespace, item_id) is None:
-            return False
-        self.store.delete(namespace, item_id)
-        return True
 
 
 def _memory_item_from_store(stored) -> MemoryItem:

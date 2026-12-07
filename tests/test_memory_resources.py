@@ -4,7 +4,7 @@ import pytest
 
 from human_chat.config import Settings
 from human_chat.memory.resources import open_memory_resource
-from tests.test_memory_maintenance import remember
+from tests.memory_fixtures import remember
 
 
 def test_sqlite_memory_resource_is_persistent(tmp_path):

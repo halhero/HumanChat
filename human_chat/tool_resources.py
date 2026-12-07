@@ -4,11 +4,11 @@ from contextlib import contextmanager
 from typing import Iterator
 
 from human_chat.config import Settings
-from human_chat.local_tool_provider import discover_local_tools
+from human_chat.local_tool_discovery import discover_local_tools
 from human_chat.logging_config import get_logger
 from human_chat.mcp_config import load_mcp_config
 from human_chat.mcp_provider import McpAsyncBridge, McpToolProvider
-from human_chat.tool_provider import ToolRegistry
+from human_chat.tool_registry import ToolRegistry
 
 
 logger = get_logger(__name__)
@@ -23,17 +23,19 @@ def open_tool_registry(settings: Settings) -> Iterator[ToolRegistry]:
         return
 
     configuration = load_mcp_config(settings.mcp_config_path)
-    if not any(server.enabled for server in configuration.servers.values()):
+    enabled_mcp_servers = {name: server for name, server in configuration.servers.items() if server.enabled}
+    if not enabled_mcp_servers:
         logger.warning("MCP is enabled but no MCP servers are enabled")
         yield registry
         return
 
     bridge = McpAsyncBridge()
     try:
-        provider = McpToolProvider(configuration, settings.mcp_config_path.parent, bridge,
+        provider = McpToolProvider(settings.mcp_config_path.parent, bridge,
+                                   concurrency=configuration.max_concurrent_server_discoveries,
                                    environment=settings.mcp_environment())
-        registry.start_discovery(f"mcp:{n}" for n, server in configuration.servers.items() if server.enabled)
-        with bridge.background(provider.publish(registry)):
+        registry.mark_sources_pending(f"mcp:{name}" for name in enabled_mcp_servers)
+        with bridge.background(provider.publish(registry, enabled_mcp_servers)):
             yield registry
     finally:
         bridge.close()

@@ -6,7 +6,7 @@ from threading import Lock
 import numpy as np
 from langchain_core.embeddings import Embeddings
 
-from human_chat.tool_provider import ToolRegistry
+from human_chat.tool_registry import ToolRegistry
 
 
 @dataclass

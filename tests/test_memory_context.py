@@ -8,19 +8,7 @@ from human_chat.memory.context import (
 )
 from human_chat.memory.index_store import MemoryIndexEntry
 from human_chat.memory.retrieval import MemoryRetriever
-
-
-class AssessmentModel:
-    def __init__(self, result):
-        self.result = result
-        self.calls = []
-
-    def with_structured_output(self, schema, **kwargs):
-        return self
-
-    def invoke(self, messages):
-        self.calls.append(messages)
-        return self.result
+from tests.model_fakes import AssessmentModel
 
 
 def test_applicability_keeps_needed_guidance_and_excludes_unrelated_candidate():

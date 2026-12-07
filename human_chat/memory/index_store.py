@@ -191,7 +191,9 @@ class SqliteMemoryIndexStore:
         desired = {entry.id: entry for entry in _index_entries_for_item(item)}
         with self._lock:
             existing_rows = self._db.execute(
-                "SELECT row_id,view_id,text FROM search_documents WHERE parent_id=?",
+                """SELECT d.row_id,d.view_id,d.text,f.lexical_text AS indexed_text
+                   FROM search_documents d LEFT JOIN search_fts f ON f.rowid=d.row_id
+                   WHERE d.parent_id=?""",
                 (item.id,),
             ).fetchall()
             existing = {row["view_id"]: row for row in existing_rows}
@@ -226,9 +228,10 @@ class SqliteMemoryIndexStore:
                 self._db.execute("DELETE FROM search_documents WHERE row_id=?", (row["row_id"],))
             for document in desired.values():
                 row = existing.get(document.id)
+                lexical = _lexical_text(document.text)
                 values = (
                     document.parent_id, document.parent_version, document.version,
-                    document.text, _lexical_text(document.text), document.status,
+                    document.text, lexical, document.status,
                     document.identity_key,
                     json.dumps(document.assertion, ensure_ascii=False) if document.assertion else None,
                     document.observed_at, document.ended_at,
@@ -239,17 +242,15 @@ class SqliteMemoryIndexStore:
                         parent_id=?,parent_version=?,view_version=?,text=?,lexical_text=?,status=?,
                         identity_key=?,assertion_json=?,observed_at=?,ended_at=? WHERE row_id=?""",
                         (*values, row_id))
-                    self._db.execute("DELETE FROM search_fts WHERE rowid=?", (row_id,))
                 else:
                     cursor = self._db.execute("""INSERT INTO search_documents(
                         view_id,parent_id,parent_version,view_version,text,lexical_text,status,
                         identity_key,assertion_json,observed_at,ended_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
                         (document.id, *values))
                     row_id = cursor.lastrowid
-                self._db.execute(
-                    "INSERT INTO search_fts(rowid,lexical_text) VALUES(?,?)",
-                    (row_id, _lexical_text(document.text)),
-                )
+                if row is None or row["indexed_text"] != lexical:
+                    self._db.execute("INSERT OR REPLACE INTO search_fts(rowid,lexical_text) VALUES(?,?)",
+                                     (row_id, lexical))
                 if document.id in vector_by_view:
                     if row and self._vector_table_exists():
                         self._db.execute("DELETE FROM search_vectors WHERE rowid=?", (row_id,))

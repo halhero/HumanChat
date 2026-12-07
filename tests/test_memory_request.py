@@ -24,12 +24,12 @@ from human_chat.memory.request import (
 )
 from human_chat.memory.retrieval import MemoryRetriever
 from human_chat.memory.service import LongTermMemoryService
-from human_chat.memory.tokens import MemoryBudgetError
+from human_chat.request_budget import RequestBudgetError
 from human_chat.token_count import payload_tokens
-from human_chat.tool_provider import ToolRegistry
-from tests.test_graph import FakeChatModel
-from tests.test_memory_context import AssessmentModel
-from tests.test_memory_maintenance import operation, remember
+from human_chat.tool_registry import ToolRegistry
+from tests.model_fakes import FakeChatModel
+from tests.model_fakes import AssessmentModel
+from tests.memory_fixtures import operation, remember
 
 
 def create_memory(tmp_path):
@@ -141,7 +141,7 @@ def test_request_rereads_deletion_and_counts_whole_request(tmp_path):
     plan, diagnostics = assemble_plan_request("plan", {"resolved_request": "代码审查"}, refs, service, [], settings)
     assert json.loads(plan[-1].content)["memory_context"] == []
     assert "context_changed_since_selection" in diagnostics
-    with pytest.raises(MemoryBudgetError):
+    with pytest.raises(RequestBudgetError):
         assemble_request("system", [], [HumanMessage(content="非常长的问题" * 3000)], {}, service, [], settings)
 
 
@@ -155,7 +155,7 @@ def test_plan_budgets_the_canonical_body_as_a_whole_bundle():
     assert diagnostics == ["memory_bundle_omitted_for_budget"]
 
     refs["bundles"][0]["critical"] = True
-    with pytest.raises(MemoryBudgetError, match="critical memory bundle"):
+    with pytest.raises(RequestBudgetError, match="critical memory bundle"):
         assemble_plan_request(*args)
 
 

@@ -22,7 +22,8 @@ def _speaker(connection: HTTPConnection) -> OwnerSpeaker:
     return state.owner_speaker
 
 
-async def _ready(connection, speaker):
+async def _check_realtime_voice_ready(connection, speaker):
+    """Check the whole listening path; the first check may load the speaker model."""
     state = connection.app.state
     configured = (
         state.conversation_service is not None and speaker.calibration is not None
@@ -46,7 +47,7 @@ async def _ready(connection, speaker):
 async def status(request: Request):
     require_local_request(request)
     speaker = _speaker(request)
-    return {"ready": await _ready(request, speaker), "enrolled": speaker.template.is_file()}
+    return {"ready": await _check_realtime_voice_ready(request, speaker), "enrolled": speaker.template.is_file()}
 
 
 async def _pcm(request: Request):
@@ -106,7 +107,7 @@ async def listen(ws: WebSocket):
             raise ListenError("审核项标识无效。")
         speaker = _speaker(ws)
         state = ws.app.state
-        if not await _ready(ws, speaker):
+        if not await _check_realtime_voice_ready(ws, speaker):
             raise ListenError("实时语音尚未就绪，请检查启动配置、声纹录入与校准。")
 
         async def frames():

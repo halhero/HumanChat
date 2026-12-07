@@ -22,13 +22,12 @@ from langchain_core.tools import InjectedToolArg
 
 from human_chat.logging_config import get_logger
 from human_chat.mcp_config import (
-    McpConfig,
     McpConfigError,
     McpPolicyConfig,
     McpServerConfig,
     resolve_mcp_connection,
 )
-from human_chat.tool_provider import RegisteredTool, ToolPolicy, ToolRegistry
+from human_chat.tool_registry import RegisteredTool, ToolPolicy, ToolRegistry
 
 
 logger = get_logger(__name__)
@@ -171,30 +170,29 @@ class McpAsyncBridge:
 class McpToolProvider:
     """Discover each server independently on the bridge that owns its tools."""
 
-    def __init__(self, configuration: McpConfig, config_directory: Path, bridge: McpAsyncBridge, *, environment):
-        self._configuration = configuration
+    def __init__(self, config_directory: Path, bridge: McpAsyncBridge, *, concurrency: int, environment):
+        self._concurrency = concurrency
         self._config_directory = config_directory
         self._bridge = bridge
         self._environment = environment
 
-    async def publish(self, registry: ToolRegistry):
-        enabled = [(name, server) for name, server in self._configuration.servers.items() if server.enabled]
+    async def publish(self, registry: ToolRegistry, enabled_servers: dict[str, McpServerConfig]):
         try:
             client_class = _load_mcp_client_class()
         except McpDependencyError:
             logger.exception("MCP adapter unavailable; local tools remain available")
-            for name, _ in enabled:
-                registry.finish_discovery(f"mcp:{name}")
+            for name in enabled_servers:
+                registry.clear_pending_source(f"mcp:{name}")
             return
 
-        semaphore = asyncio.Semaphore(self._configuration.max_concurrent_server_discoveries)
+        semaphore = asyncio.Semaphore(self._concurrency)
         async def discover(name, server):
             try:
                 await self._publish_server(name, server, registry, semaphore, client_class)
             finally:
-                registry.finish_discovery(f"mcp:{name}")
+                registry.clear_pending_source(f"mcp:{name}")
 
-        tasks = [asyncio.create_task(discover(n, s), name=f"mcp-discovery:{n}") for n, s in enabled]
+        tasks = [asyncio.create_task(discover(n, s), name=f"mcp-discovery:{n}") for n, s in enabled_servers.items()]
         for task, result in zip(tasks, await asyncio.gather(*tasks, return_exceptions=True)):
             if isinstance(result, Exception):
                 logger.error("Unhandled discovery failure in %s", task.get_name(), exc_info=result)
@@ -225,14 +223,14 @@ class McpToolProvider:
                 break
 
         try:
-            entries = self._register_server_tools(name, server, tools)
+            entries = self._build_registrations(name, server, tools)
             added = registry.register_many(entries)
         except Exception:
             logger.exception("MCP registration failed for %s; no discovery retry", name)
             return
         logger.info("MCP server %s published %d new tools", name, added)
 
-    def _register_server_tools(
+    def _build_registrations(
         self,
         server_name: str,
         server: McpServerConfig,

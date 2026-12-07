@@ -14,8 +14,8 @@ import human_chat.graph as graph_module
 import human_chat.mcp_provider as mcp
 from human_chat.api.app import create_api
 from tests.application_settings import isolated_settings
-from human_chat.tool_provider import RegisteredTool, ToolPolicy, ToolRegistry
-from tests.test_graph import FakeChatModel, discover, stub_embeddings
+from human_chat.tool_registry import RegisteredTool, ToolPolicy, ToolRegistry
+from tests.model_fakes import FakeChatModel, discover, stub_embeddings
 
 
 def test_http_tool_review_restart_preserves_tool_only_contract(monkeypatch, tmp_path):
@@ -58,7 +58,7 @@ def test_http_tool_review_restart_preserves_tool_only_contract(monkeypatch, tmp_
         response = client.post(f"/api/v1/turns/{turn_id}/decision", json={"decision": "approve"})
         assert response.status_code == 200 and "message.completed" in response.text and "turn.completed" in response.text
         assert "memory.saved" not in response.text and calls == ["synthetic"]
-        assert len(model.understanding_calls) == 1
+        assert len(model.structured_calls) == 1
         messages = client.get(f"/api/v1/sessions/{session_id}").json()["messages"]
         assert [(message["role"], message["content"]) for message in messages] == [
             ("user", "执行验证操作"),
@@ -118,7 +118,7 @@ def test_mcp_review_reopens_from_sqlite_and_resumes_only_original_calls(monkeypa
                 return []
         return [proxy("docs_search_files", "docs")]
 
-    finish = ToolRegistry.finish_discovery
+    finish = ToolRegistry.clear_pending_source
     def observe(registry, source):
         finish(registry, source)
         finished[source.removeprefix("mcp:")].set()
@@ -127,7 +127,7 @@ def test_mcp_review_reopens_from_sqlite_and_resumes_only_original_calls(monkeypa
     async def skip_retry_delay(seconds, *args, **kwargs):
         return await sleep(0 if seconds == 10 else seconds, *args, **kwargs)
 
-    monkeypatch.setattr(ToolRegistry, "finish_discovery", observe)
+    monkeypatch.setattr(ToolRegistry, "clear_pending_source", observe)
     monkeypatch.setattr(mcp, "_load_mcp_client_class", lambda: object)
     monkeypatch.setattr(mcp.McpToolProvider, "_discover_tools", fetch)
     monkeypatch.setattr(mcp.asyncio, "sleep", skip_retry_delay)
@@ -157,7 +157,8 @@ def test_mcp_review_reopens_from_sqlite_and_resumes_only_original_calls(monkeypa
         sid = http.post("/api/v1/sessions").json()["id"]
         stream = http.post(f"/api/v1/sessions/{sid}/turns", json={"message": "remote"})
         assert "review.required" in stream.text and "test-secret" not in stream.text
-        actions = http.app.state.human_chat_application.get_pending_review(sid)["action_requests"]
+        application = http.app.state.human_chat_application
+        actions = application.get_pending_review(application.get_session(sid))["action_requests"]
         assert [a.get("source") for a in actions] == [
             None if outcome in {"legacy", "mixed"} else "mcp:docs", None if outcome == "legacy" else "mcp:audit"]
         assert not executed

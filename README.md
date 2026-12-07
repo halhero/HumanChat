@@ -52,9 +52,9 @@ HumanChat/
     messages.py               # Shared source identity and provenance
     voice/                    # STT, TTS, and optional local TTS process lifecycle
     mcp_*.py                  # MCP configuration and providers
-    session_*.py              # Session model and repository contract
-    storage/                  # Persistence composition
-    tool_*.py / tools.py      # Tool registry, policies, and local tools
+    session_*.py              # Session model, repository contract and JSON persistence
+    tool_registry.py          # Live tool registrations, policies and source availability
+    local_tools/              # Bundled tool declarations and their implementations
   web/                        # React, TypeScript, Vite frontend
   tests/                      # Current backend regression tests
   资料/                       # Design and change records
@@ -308,8 +308,8 @@ uses FTS5 BM25; production vector search uses pgvector HNSW. The two bounded res
 merged with reciprocal-rank fusion before task applicability is judged. Only selected parent
 IDs are read from canonical storage, and those references are rechecked when the final model
 request is assembled. Explicit `scope=全局` rules reserve a bounded part of the candidate window;
-task and project scopes remain searchable through the current question plus bounded recent
-context. All answer-recall channels share one final candidate limit, so applicability input no
+lexical and semantic answer recall use the resolved request. Bounded recent conversation is
+passed separately to judge candidate applicability. All answer-recall channels share one final candidate limit, so applicability input no
 longer grows with the total number of current memories.
 
 ```env

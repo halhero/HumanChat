@@ -102,6 +102,10 @@ class Settings(BaseModel):
     gpt_sovits_api_script: str = "api_v2.py"
 
     @property
+    def effective_embedding_base_url(self) -> str:
+        return self.memory_embedding_base_url or self.llm_base_url
+
+    @property
     def stt_upload_limit_bytes(self) -> int:
         # Leave headroom for base64 and the data URL within Qwen's 10 MiB limit.
         if self.stt_provider == "dashscope":

@@ -8,11 +8,11 @@ import pytest
 from langchain_core.tools import tool
 
 import human_chat.mcp_provider as mcp
-import human_chat.local_tool_provider as local_provider
-from human_chat.local_tool_provider import discover_local_tools
+import human_chat.local_tool_discovery as local_provider
+from human_chat.local_tool_discovery import discover_local_tools
 from human_chat.mcp_config import McpConfig, McpServerConfig
 from human_chat.mcp_provider import McpAsyncBridge
-from human_chat.tool_provider import (
+from human_chat.tool_registry import (
     ToolPolicy,
     RegisteredTool,
     ToolRegistry,
@@ -66,7 +66,7 @@ def test_local_policy_omissions_and_invalid_declarations(tmp_path, monkeypatch, 
     from langgraph.runtime import RunControl
     import human_chat.application as application
     import human_chat.graph as graph
-    from tests.test_graph import FakeChatModel, discover, stub_embeddings
+    from tests.model_fakes import FakeChatModel, discover, stub_embeddings
     from tests.application_settings import isolated_settings
 
     model = FakeChatModel([discover("readonly"), AIMessage(content="", tool_calls=[
@@ -80,7 +80,7 @@ def test_local_policy_omissions_and_invalid_declarations(tmp_path, monkeypatch, 
     with application.open_human_chat_application(isolated_settings(tmp_path)) as app:
         session = app.create_session()
         list(app.stream_turn(session.id, "readonly", control=RunControl()))
-        assert app.get_pending_review(session.id)["action_requests"][0]["name"] == "readonly"
+        assert app.get_pending_review(session)["action_requests"][0]["name"] == "readonly"
         list(app.resume_turn(session.id, {"decisions": [{"type": "reject", "message": "rejected"}]},
                              control=RunControl()))
         assert any(isinstance(msg, ToolMessage) and msg.tool_call_id == "read" and "rejected" in msg.content
@@ -102,9 +102,9 @@ def test_internal_names_do_not_reach_registry_or_search(caplog):
 
 def test_duplicate_remote_address_drops_whole_group(tmp_path, caplog):
     server = McpServerConfig(connection={"transport": "stdio", "command": "unused", "args": []})
-    provider = mcp.McpToolProvider(McpConfig(servers={"archive": server}), tmp_path, None, environment={})
+    provider = mcp.McpToolProvider(tmp_path, None, concurrency=1, environment={})
     tools = [demo_tool.model_copy(update={"name": "archive_" + n}) for n in ("files", "files", "list")]
-    registry = ToolRegistry(provider._register_server_tools("archive", server, tools))
+    registry = ToolRegistry(provider._build_registrations("archive", server, tools))
     assert [t.name for t in registry.registrations()] == ["archive_list"]
     assert registry.get_tool("archive_list").invoke({"value": "ok"}) == "ok"
     assert any(all(part in m for part in ("archive", "'files'", "archive_files", "2 times", "skipping all"))
@@ -260,8 +260,8 @@ def test_local_stdio_mcp_adapter_discovers_and_invokes_real_proxy(tmp_path):
     registry = ToolRegistry()
     bridge = McpAsyncBridge()
     try:
-        provider = mcp.McpToolProvider(McpConfig(servers={"fixture": server}), tmp_path, bridge, environment={})
-        bridge.submit(provider.publish(registry)).result(timeout=30)
+        provider = mcp.McpToolProvider(tmp_path, bridge, concurrency=1, environment={})
+        bridge.submit(provider.publish(registry, {"fixture": server})).result(timeout=30)
         entry = registry.get_registration("fixture_echo")
         assert entry.policy == ToolPolicy(True, False)
         result = entry.tool.invoke({"name": entry.name, "type": "tool_call", "id": "stdio",
@@ -294,11 +294,11 @@ def test_servers_publish_independently_and_return_slot_during_retry(monkeypatch,
         config = McpConfig(servers={n: McpServerConfig(connection={"transport": "stdio", "command": "unused", "args": []})
                                     for n in ("docs", "docs_search")}, max_concurrent_server_discoveries=1)
         registry = ToolRegistry()
-        provider = mcp.McpToolProvider(config, tmp_path, None, environment={})
+        provider = mcp.McpToolProvider(tmp_path, None, concurrency=config.max_concurrent_server_discoveries, environment={})
         monkeypatch.setattr(mcp, "_load_mcp_client_class", lambda: object)
         monkeypatch.setattr(mcp.McpToolProvider, "_discover_tools", discover)
         monkeypatch.setattr(mcp.asyncio, "sleep", delay)
-        task = asyncio.create_task(provider.publish(registry))
+        task = asyncio.create_task(provider.publish(registry, config.servers))
         await asyncio.wait_for(fast_finished.wait(), timeout=2)
         resume_retry.set()
         await asyncio.wait_for(task, timeout=2)

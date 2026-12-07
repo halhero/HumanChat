@@ -117,7 +117,7 @@ def ground_candidate(claim: Candidate, batch: SourceBatch):
 
 
 class MemoryFormation:
-    def __init__(self, service, llm, settings, retriever=None):
+    def __init__(self, service, llm, settings, retriever):
         self.service, self.llm, self.settings, self.retriever = service, llm, settings, retriever
 
     def extract(self, batch: SourceBatch):

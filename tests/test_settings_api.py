@@ -10,6 +10,7 @@ from threading import Thread
 import pytest
 from fastapi.testclient import TestClient
 
+from human_chat import settings_editor
 from human_chat.api.app import create_api
 from human_chat.api.routes import settings as routes
 from human_chat.character import load_character
@@ -120,20 +121,20 @@ def test_environment_precedence_and_repairable_prefill(files, monkeypatch):
         assert api.patch(URL, json={"openai_api_key": "ignored"}).status_code == 422
         assert api.patch(URL, json={"stt_provider": "openai"}).is_success
     with client(files) as api:
-        assert api.app.state.settings_form.values["openai_api_key"] == "fixture-secret"
+        assert api.app.state.settings_editor.values["openai_api_key"] == "fixture-secret"
 
 
 def test_failed_profile_write_keeps_env_and_discards_upload(files, monkeypatch):
     base, env = files
     old = env.read_bytes()
-    write = routes.replace_file
+    write = settings_editor.replace_file
 
     def fail_profile(path, data):
         if path == base.character_path:
             raise OSError("test")
         write(path, data)
 
-    monkeypatch.setattr(routes, "replace_file", fail_profile)
+    monkeypatch.setattr(settings_editor, "replace_file", fail_profile)
     with client(files) as api:
         result = api.patch(URL, json={"openai_api_key": "unsaved", "reference_audio": "YWJj",
                                       "reference_audio_name": "ref.wav"})
@@ -146,7 +147,7 @@ def test_mcp_expansion_preserves_file_and_environment_precedence(files, monkeypa
     base, env = files
     env.write_text(env.read_text() + "TEST_BASE=file\nTEST_MCP_LINK=${TEST_BASE}\n")
     monkeypatch.setenv("TEST_BASE", "process")
-    form = routes.SettingsForm(env, base)
+    form = settings_editor.SettingsEditor(env, base)
     settings, *_ = form.prepare({})
     server = McpServerConfig(connection={"transport": "stdio", "command": "unused", "args": [],
                                          "env": {"TOKEN": "${OPENAI_API_KEY}"}})
@@ -249,7 +250,7 @@ def test_safe_upload_preset_and_partial_voice(files, monkeypatch, tmp_path):
         uploads.append(path)
 
     monkeypatch.setattr(routes, "probe", probe)
-    monkeypatch.setattr(routes, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(settings_editor, "PROJECT_ROOT", tmp_path)
     presets = tmp_path / "web/src/assets/avatars"
     presets.mkdir(parents=True)
     (presets / "sample.png").touch()

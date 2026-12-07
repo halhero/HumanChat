@@ -5,26 +5,17 @@ import json
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
-from human_chat.memory.tokens import MemoryBudgetError
-from human_chat.token_count import payload_tokens
+from human_chat.history import iter_recent_turns
+from human_chat.request_budget import RequestBudgetError, fits_request_budget
 
 
 def context_references(context):
     return {"diagnostics": context.diagnostics,
-            "bundles": [{"id": b.id, "critical": b.critical, "required": b.required,
+            "bundles": [{"critical": b.critical, "required": b.required,
                          "entries": [{"id": c.entry.id, "parent_id": c.entry.parent_id,
                                       "parent_version": c.entry.parent_version,
                                       "purpose": d.purpose} for c, d in b.entries]}
                         for b in context.bundles]}
-
-
-def history_groups(messages):
-    groups = []
-    for message in messages:
-        if isinstance(message, HumanMessage) or not groups:
-            groups.append([])
-        groups[-1].append(message)
-    return groups
 
 
 def _selected_memory_record(entry, item):
@@ -72,16 +63,6 @@ def _selected_memory_record(entry, item):
     }
 
 
-def _fits_budget(messages, schemas, settings):
-    payload = {"messages": [m.model_dump(mode="json") for m in messages], "tools": schemas}
-    return payload_tokens(payload) + 128 <= settings.chat_context_tokens - settings.chat_output_tokens
-
-
-def check_request_budget(messages, tools, settings):
-    if not _fits_budget(messages, [convert_to_openai_tool(t) for t in tools], settings):
-        raise MemoryBudgetError("Model messages and tool definitions exceed the chat input budget")
-
-
 def _select_memory_records(references, service, fits):
     """Resolve the selected versions and admit whole bundles against this caller's budget."""
     diagnostics = list(references.get("diagnostics", []))
@@ -109,7 +90,7 @@ def _select_memory_records(references, service, fits):
         if fits([*selected, *records]):
             selected.extend(records)
         elif bundle["critical"]:
-            raise MemoryBudgetError("Applicable critical memory bundle cannot fit without losing its constraints")
+            raise RequestBudgetError("Applicable critical memory bundle cannot fit without losing its constraints")
         else:
             diagnostics.append("memory_bundle_omitted_for_budget")
     return selected, diagnostics
@@ -124,10 +105,10 @@ def assemble_plan_request(system_prompt, payload, references, service, tools, se
         return [system, HumanMessage(content=body)]
 
     def fits(records):
-        return _fits_budget(messages(records), schemas, settings)
+        return fits_request_budget(messages(records), schemas, settings)
 
     if not fits([]):
-        raise MemoryBudgetError("Plan messages and tool definitions exceed the chat input budget")
+        raise RequestBudgetError("Plan messages and tool definitions exceed the chat input budget")
     records, diagnostics = _select_memory_records(references, service, fits)
     return messages(records), list(dict.fromkeys(diagnostics))
 
@@ -141,13 +122,13 @@ def assemble_request(system_prompt, history, current, references, service, tools
         return [SystemMessage(content=system_prompt + memory), *previous, *current]
 
     def fits(records, previous):
-        return _fits_budget(request(records, previous), schemas, settings)
+        return fits_request_budget(request(records, previous), schemas, settings)
 
     if not fits([], []):
-        raise MemoryBudgetError("Current question, tool results and tool definitions exceed the chat input budget")
+        raise RequestBudgetError("Current question, tool results and tool definitions exceed the chat input budget")
     selected, diagnostics = _select_memory_records(references, service, lambda records: fits(records, []))
     selected_history = []
-    for group in reversed(history_groups(history)):
+    for group in iter_recent_turns(history):
         if not fits(selected, [*group, *selected_history]):
             diagnostics.append("older_history_omitted_for_budget")
             break

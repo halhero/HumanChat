@@ -32,7 +32,7 @@ from human_chat.memory.service import MemoryService
 from human_chat.messages import SourceMessage, message_text, new_source
 from human_chat.request_understanding import invoke_request_understanding
 from human_chat.schemas import ChatState
-from human_chat.tool_provider import ToolRegistry
+from human_chat.tool_registry import ToolRegistry
 from human_chat.tool_search import ToolSearch
 from human_chat.tool_discovery import DISCOVERY_PROMPT, ToolDiscovery, make_search_tool
 from human_chat.tool_review import ExecutorReview, ask_user
@@ -193,7 +193,7 @@ def build_graph(
         current = [
             SourceMessage.model_validate(state.input_source).to_message()
         ]
-        conversation = build_request(state, current, base_tools)
+        conversation = build_react_messages(state, current, base_tools)
         result = react_agent.invoke(
             {"messages": conversation, "loaded_tool_names": []},
             config=config,
@@ -232,12 +232,7 @@ def build_graph(
             )
         for step in plan.steps:
             step.suggested_tool_names = list(dict.fromkeys(name for name in step.suggested_tool_names if name in hits))
-        return {
-            "remaining_steps": plan.steps,
-            "step_history": [],
-            "step_used_ask_user": False,
-            "plan_end_reason": None,
-        }
+        return {"remaining_steps": plan.steps}
 
     def before_plan_step(
         state: ChatState,
@@ -379,7 +374,7 @@ def build_graph(
         ])
         return {"assistant_text": message_text(response)}
 
-    def build_request(state, current, tools):
+    def build_react_messages(state, current, tools):
         conversation, diagnostics = assemble_request(_build_system_prompt(active_character, state.resolved_request), state.messages,
             current, state.memory_context, memory_service, tools, settings)
         if diagnostics:

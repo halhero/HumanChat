@@ -37,7 +37,7 @@ def open_voice_resource(
     """Open voice clients and manage only the TTS process started here."""
 
     stt = create_stt_service(settings)
-    tts = _create_tts_service(settings, character)
+    tts = create_tts_service(settings, character)
     owned_process: subprocess.Popen | None = None
 
     try:
@@ -74,7 +74,7 @@ def create_stt_service(settings: Settings) -> SpeechToTextService | None:
     )
 
 
-def _create_tts_service(
+def create_tts_service(
     settings: Settings,
     character: Character,
 ) -> TextToSpeechService | None:

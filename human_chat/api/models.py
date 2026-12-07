@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator
 
 
 class HealthFeatures(BaseModel):
@@ -56,42 +56,6 @@ class StartTurnRequest(BaseModel):
         if not normalized:
             raise ValueError("message must not be blank")
         return normalized
-
-
-class ReviewDecisionRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    decision: Literal[
-        "approve",
-        "reject",
-        "respond",
-        "stop",
-    ]
-    message: str | None = None
-
-    @field_validator("message")
-    @classmethod
-    def normalize_message(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        normalized = value.strip()
-        return normalized or None
-
-    @model_validator(mode="after")
-    def validate_required_message(self):
-        if self.decision == "respond" and not self.message:
-            raise ValueError(f"{self.decision} requires a non-empty message")
-        return self
-
-
-class ReviewItemDecision(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    id: str = Field(min_length=1)
-    decision: Literal["approve", "reject", "unavailable"]
-
-
-class ItemizedReviewRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    items: list[ReviewItemDecision] = Field(min_length=1)
 
 
 class TurnStatusResponse(BaseModel):

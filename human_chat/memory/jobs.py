@@ -77,7 +77,7 @@ class MemoryJobs:
             )
             return job_id
 
-    def next(self):
+    def get_next_due_job(self):
         with self._lock:
             row = self._db.execute("""SELECT * FROM memory_jobs
                 WHERE status IN ('pending','planned') AND retry_at <= ? ORDER BY source_time,id LIMIT 1""",
@@ -97,13 +97,11 @@ class MemoryJobs:
     def failed(self, job):
         attempts = job["attempts"] + 1
         with self._lock, self._db:
-            self._db.execute("UPDATE memory_jobs SET attempts=?,status=?,retry_at=?,error=? WHERE id=? AND status!='done'",
-                (attempts, "failed" if attempts >= 3 else "planned" if job["plan"] else "pending",
+            self._db.execute("""UPDATE memory_jobs SET attempts=?,status=CASE WHEN ? >= 3 THEN 'failed'
+                    WHEN plan IS NOT NULL THEN 'planned' ELSE 'pending' END,
+                    retry_at=?,error=? WHERE id=? AND status!='done'""",
+                (attempts, attempts,
                  time.time() + 2 ** attempts, "maintenance_failed", job["id"]))
-
-    def is_done(self, job_id):
-        with self._lock:
-            return self._db.execute("SELECT status FROM memory_jobs WHERE id=?", (job_id,)).fetchone()[0] == "done"
 
     def close(self):
         self._db.close()
@@ -124,7 +122,7 @@ class MemoryWorker:
         self._wake.set()
 
     def process_one(self):
-        job = self.jobs.next()
+        job = self.jobs.get_next_due_job()
         if job is None:
             return False
         try:
@@ -135,9 +133,6 @@ class MemoryWorker:
             else:
                 plan = self.formation.prepare(self.load_source(job), job["id"])
                 self.jobs.save_plan(job["id"], plan)
-                job["plan"] = plan.model_dump_json()
-            if self.jobs.is_done(job["id"]):
-                return True
             outcomes = [self.service.apply(operation).outcome for operation in plan.operations]
             self.jobs.finish(job["id"], ",".join(outcomes) if outcomes else "no_supported_change")
             if plan.diagnostics:
