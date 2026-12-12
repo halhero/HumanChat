@@ -3,13 +3,8 @@
 import sqlite3
 import time
 from pathlib import Path
-from threading import Event, RLock, Thread
+from threading import RLock
 from uuid import NAMESPACE_URL, uuid5
-
-from human_chat.logging_config import get_logger
-from human_chat.memory.formation import FormationPlan
-
-logger = get_logger(__name__)
 
 
 class MemoryJobs:
@@ -105,52 +100,3 @@ class MemoryJobs:
 
     def close(self):
         self._db.close()
-
-
-class MemoryWorker:
-    def __init__(self, jobs, formation, service, load_source):
-        self.jobs, self.formation, self.service = jobs, formation, service
-        self.load_source = load_source
-        self._wake, self._stop = Event(), Event()
-        self._thread = None
-
-    def start(self):
-        self._thread = Thread(target=self._run, name="human-chat-memory", daemon=False)
-        self._thread.start()
-
-    def notify(self):
-        self._wake.set()
-
-    def process_one(self):
-        job = self.jobs.get_next_due_job()
-        if job is None:
-            return False
-        try:
-            if job["user_id"] != self.service.user_id:
-                raise ValueError("Maintenance job belongs to another user")
-            if job["plan"]:
-                plan = FormationPlan.model_validate_json(job["plan"])
-            else:
-                plan = self.formation.prepare(self.load_source(job), job["id"])
-                self.jobs.save_plan(job["id"], plan)
-            outcomes = [self.service.apply(operation).outcome for operation in plan.operations]
-            self.jobs.finish(job["id"], ",".join(outcomes) if outcomes else "no_supported_change")
-            if plan.diagnostics:
-                logger.info("Memory job %s deferred/rejected %s candidates", job["id"], len(plan.diagnostics))
-        except Exception:
-            logger.exception("Memory job %s failed", job["id"])
-            self.jobs.failed(job)
-        return True
-
-    def _run(self):
-        while not self._stop.is_set():
-            processed = self.process_one()
-            if not processed:
-                self._wake.wait(5)
-                self._wake.clear()
-
-    def close(self):
-        self._stop.set()
-        self._wake.set()
-        if self._thread:
-            self._thread.join()

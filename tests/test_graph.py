@@ -14,7 +14,7 @@ from langgraph.store.memory import InMemoryStore
 import human_chat.application as application_module
 import human_chat.agent.graph as graph_module
 import human_chat.mcp_provider as mcp
-from human_chat.application import HumanChatApplication, open_human_chat_application
+from human_chat.application import open_human_chat_application
 from human_chat.character import Character, CharacterTtsConfig
 from human_chat.config import Settings
 from human_chat.conversation import ConversationService
@@ -29,12 +29,10 @@ from human_chat.memory.context import (
 )
 from human_chat.memory.formation import FormationPlan, MemoryFormation
 from human_chat.memory.index_store import MemoryIndexEntry, SqliteMemoryIndexStore
-from human_chat.memory.jobs import MemoryJobs
 from human_chat.memory.models import Assertion, Evidence, Mutation
 from human_chat.memory.repository import LangGraphMemoryRepository
 from human_chat.memory.retrieval import MemoryRetriever, RecallResult, RecalledMemory
 from human_chat.memory.service import LongTermMemoryService
-from human_chat.messages import new_source
 from human_chat.agent.plan_execute.models import ExecutionPlan, InitialPlanningResult, ReplanDecision
 from human_chat.agent.request_understanding import MemoryTriageDecision, TriageDecision
 from human_chat.tool_registry import RegisteredTool, ToolPolicy, ToolRegistry
@@ -877,45 +875,6 @@ def test_review_decisions_map_to_their_own_resume_protocol():
         )
 
 
-def test_completed_turn_enqueues_known_source_without_converting_history(monkeypatch):
-    source = new_source("current", user_id="default", session_id="session")
-    assistant = new_source("reply", user_id="default", session_id="session", role="assistant")
-    enqueued = []
-    application = HumanChatApplication.__new__(HumanChatApplication)
-    application._settings = Settings(memory_extraction_enabled=True)
-    application._memory_worker = SimpleNamespace(notify=lambda: None)
-    monkeypatch.setattr(
-        application_module,
-        "history_sources",
-        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("full history converted")),
-    )
-    snapshot = SimpleNamespace(
-        values={
-            "input_source": source.model_dump(mode="json"),
-            "messages": [
-                HumanMessage(id="old-user", content="old"),
-                AIMessage(id="old-assistant", content="old reply"),
-                source.to_message(),
-                assistant.to_message(),
-            ],
-        },
-        config={"configurable": {"checkpoint_id": "checkpoint"}},
-    )
-    application._memory_jobs = SimpleNamespace(
-        promote_pending=lambda source_id, checkpoint_id: enqueued.append({
-            "source_id": source_id,
-            "checkpoint_id": checkpoint_id,
-        }),
-    )
-
-    application._enqueue_memory_source(
-        SimpleNamespace(id="session", thread_id="session"),
-        snapshot,
-    )
-
-    assert enqueued[0]["source_id"] == source.id
-
-
 def test_session_metadata_reads_do_not_check_checkpoint_or_rewrite_metadata(tmp_path, monkeypatch):
     with open_human_chat_application(isolated_settings(tmp_path)) as app:
         first = app.create_session()
@@ -966,40 +925,6 @@ def test_startup_does_not_scan_session_repository(monkeypatch, tmp_path):
         session_repository=NoScanRepository(),
     ):
         pass
-
-
-def test_startup_recovers_only_registered_pending_source(tmp_path):
-    source = new_source("current", user_id="default", session_id="thread-1")
-    assistant = new_source("reply", user_id="default", session_id="thread-1", role="assistant")
-    snapshot = SimpleNamespace(
-        values={
-            "input_source": source.model_dump(mode="json"),
-            "messages": [source.to_message(), assistant.to_message()],
-        },
-        config={"configurable": {"checkpoint_id": "checkpoint-1"}},
-        interrupts=[],
-    )
-    requested = []
-    application = HumanChatApplication.__new__(HumanChatApplication)
-    application._settings = Settings(memory_extraction_enabled=True)
-    application._memory_jobs = MemoryJobs(tmp_path / "jobs.sqlite")
-    application._memory_jobs.register_pending(
-        user_id="default",
-        thread_id="thread-1",
-        source_id=source.id,
-        source_time=source.occurred_at,
-    )
-    application._graph = SimpleNamespace(get_state=lambda config: (
-        requested.append(config["configurable"]["thread_id"]),
-        snapshot,
-    )[1])
-
-    application._recover_pending_memory_sources()
-
-    assert requested == ["thread-1"]
-    assert application._memory_jobs.pending_sources() == []
-    assert application._memory_jobs.get_next_due_job()["source_id"] == source.id
-    application._memory_jobs.close()
 
 
 def test_memory_background_does_not_hold_turn_and_survives_restart(monkeypatch, tmp_path):
@@ -1055,7 +980,7 @@ def test_memory_background_does_not_hold_turn_and_survives_restart(monkeypatch, 
         with open_human_chat_application(settings) as application:
             recovered = ConversationService(application)
             assert application._memory.retriever.has_documents()
-            assert application._memory_jobs.get_next_due_job() is None
+            assert application._memory_worker.jobs.get_next_due_job() is None
             assert await recovered.get_session_turn(session.id) is None
             await recovered.shutdown()
 
@@ -1089,7 +1014,7 @@ def test_cancelled_tool_review_does_not_return_from_checkpoint(monkeypatch, tmp_
             assert events[-1].type == "review.required" and events[-1].data["kind"] == "tool"
             assert await service.cancel_turn(stream.turn_id) == "cancelled"
             assert application.get_pending_review(session) is None
-            assert application._memory_jobs.pending_sources() == []
+            assert application._memory_worker.jobs.pending_sources() == []
             assert not application._memory.retriever.has_documents()
             assert application.get_session_with_messages(session.id)[1] == []
             fresh_service = ConversationService(application)
@@ -1228,7 +1153,7 @@ def test_successive_item_reviews_and_ephemeral_bilingual_reply(monkeypatch, tmp_
                         raise RuntimeError("provider unavailable")
                     return {"intent": outcome}
 
-                app._review_intent_model = SimpleNamespace(invoke=classify)
+                app._spoken_review._model = SimpleNamespace(invoke=classify)
                 assert await service.classify_review_speech(stream.turn_id, second, "fixture") == expected
             assert not calls
             resumed = await service.resume_turn(stream.turn_id, decision=ItemizedReviewRequest(items=[
@@ -1255,7 +1180,7 @@ def test_successive_item_reviews_and_ephemeral_bilingual_reply(monkeypatch, tmp_
             assert model.calls[-1][-1].content == "完成"
             history = app.get_session_with_messages(session.id)[1]
             assert [m.content for m in history] == ["question", "完成"]
-            snapshot = app._graph.get_state(app._graph_config(session.thread_id))
+            snapshot = app._read_session_snapshot(session)
             assert "完了しました" not in repr(snapshot.values)
             await service.shutdown()
 
@@ -1317,7 +1242,7 @@ def test_discovery_limit_survives_approval_but_resets_for_next_scope(monkeypatch
                 assert "record" not in model.visible_tools[4]
             else:
                 assert executed == ["A"]
-                snapshot = app._graph.get_state(app._graph_config(session.thread_id))
+                snapshot = app._read_session_snapshot(session)
                 assert [r["result"]["status"] if isinstance(r, dict) else r.result.status
                         for r in snapshot.values["step_history"]] == ["failed", "completed"]
                 assert "record" in model.visible_tools[0] and "record" not in model.visible_tools[2]
@@ -1398,9 +1323,7 @@ def test_ask_user_resumes_same_executor_once(monkeypatch, tmp_path, mode, choice
                 event async for event in service.iter_events(resumed)
             ]
             assert resumed_events[-1].type == "turn.completed"
-            snapshot = application._graph.get_state(
-                application._graph_config(session.thread_id)
-            )
+            snapshot = application._read_session_snapshot(session)
             feedback = model.calls[1][-1]
             assert feedback.tool_call_id == "ask-name"
             assert feedback.status == ("success" if choice == "respond" else "error")
