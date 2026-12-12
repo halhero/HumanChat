@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from langchain_core.messages import AIMessage
 
 import human_chat.application as application_module
-from human_chat.request_understanding import TriageDecision
+from human_chat.agent.request_understanding import TriageDecision
 
 
 class FakeChatModel:

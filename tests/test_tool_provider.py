@@ -65,7 +65,7 @@ def test_local_policy_omissions_and_invalid_declarations(tmp_path, monkeypatch, 
     from langchain_core.messages import AIMessage, ToolMessage
     from langgraph.runtime import RunControl
     import human_chat.application as application
-    import human_chat.graph as graph
+    import human_chat.agent.graph as graph
     from tests.model_fakes import FakeChatModel, discover, stub_embeddings
     from tests.application_settings import isolated_settings
 

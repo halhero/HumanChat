@@ -1,10 +1,9 @@
 import pytest
 from pydantic import ValidationError
 
+from human_chat.agent.plan_execute.models import ExecutionPlan, ReplanDecision
 from human_chat.execution import (
-    ExecutionPlan,
     PlanStep,
-    ReplanDecision,
     StepExecutionRecord,
     StepResultSubmission,
 )

@@ -1,6 +1,6 @@
 from fastapi.testclient import TestClient
 
-import human_chat.graph as graph_module
+import human_chat.agent.graph as graph_module
 from human_chat.api.app import create_api
 from tests.application_settings import isolated_settings
 from tests.model_fakes import FakeChatModel

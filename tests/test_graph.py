@@ -12,7 +12,7 @@ from langgraph.runtime import RunControl
 from langgraph.store.memory import InMemoryStore
 
 import human_chat.application as application_module
-import human_chat.graph as graph_module
+import human_chat.agent.graph as graph_module
 import human_chat.mcp_provider as mcp
 from human_chat.application import HumanChatApplication, open_human_chat_application
 from human_chat.character import Character, CharacterTtsConfig
@@ -35,8 +35,8 @@ from human_chat.memory.repository import LangGraphMemoryRepository
 from human_chat.memory.retrieval import MemoryRetriever, RecallResult, RecalledMemory
 from human_chat.memory.service import LongTermMemoryService
 from human_chat.messages import new_source
-from human_chat.execution import ExecutionPlan, InitialPlanningResult, ReplanDecision
-from human_chat.request_understanding import MemoryTriageDecision, TriageDecision
+from human_chat.agent.plan_execute.models import ExecutionPlan, InitialPlanningResult, ReplanDecision
+from human_chat.agent.request_understanding import MemoryTriageDecision, TriageDecision
 from human_chat.tool_registry import RegisteredTool, ToolPolicy, ToolRegistry
 from human_chat.tool_search import ToolSearch
 from tests.application_settings import isolated_settings

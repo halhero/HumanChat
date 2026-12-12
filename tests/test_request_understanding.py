@@ -5,7 +5,7 @@ from pydantic import ValidationError
 
 from human_chat.memory.index_store import MemoryIndexEntry
 from human_chat.memory.retrieval import RecallResult, RecalledMemory
-from human_chat.request_understanding import (
+from human_chat.agent.request_understanding import (
     MemoryTriageDecision,
     TRIAGE_MEMORY_LIMIT,
     TriageDecision,

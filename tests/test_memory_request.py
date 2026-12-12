@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 
-import human_chat.graph as graph_module
+import human_chat.agent.graph as graph_module
 import human_chat.context.history as history_module
 from human_chat.context.history import select_recent_turns
 from human_chat.character import Character

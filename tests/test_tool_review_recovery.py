@@ -10,7 +10,7 @@ from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import tool
 
 import human_chat.application as application_module
-import human_chat.graph as graph_module
+import human_chat.agent.graph as graph_module
 import human_chat.mcp_provider as mcp
 from human_chat.api.app import create_api
 from tests.application_settings import isolated_settings

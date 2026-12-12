@@ -47,7 +47,10 @@ HumanChat/
     checkpointing.py          # Managed LangGraph checkpointer
     character.py              # Character prompt model and loader
     config.py                 # Environment settings
-    graph.py                  # LangGraph Agent workflow
+    agent/                    # Turn graph, request understanding, ReAct and Plan-Execute
+    execution.py              # Stable checkpoint types for plan steps and results
+    context/                  # Model request assembly, history and input budget
+    assistant/                # Persona instructions and spoken reply scripts
     memory/                   # Records, formation, retrieval, context, jobs and persistence
     messages.py               # Shared source identity and provenance
     voice/                    # STT, TTS, and optional local TTS process lifecycle

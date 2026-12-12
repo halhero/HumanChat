@@ -15,7 +15,7 @@ from langgraph.types import Command
 from human_chat.character import Character, load_character
 from human_chat.checkpointing import CheckpointerResource, open_checkpointer
 from human_chat.config import Settings
-from human_chat.graph import build_graph
+from human_chat.agent.graph import build_graph
 from human_chat.llm import create_chat_model, create_embeddings
 from human_chat.tool_search import ToolSearch
 from human_chat.logging_config import get_logger

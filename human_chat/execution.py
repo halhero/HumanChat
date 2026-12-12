@@ -1,9 +1,8 @@
-"""Execution-mode contracts, checkpointed plan records and step limits."""
+"""Stable import paths for checkpointed step records and execution state types."""
 
-from typing import Annotated, Literal
+from typing import Literal
 
-from langchain.agents.middleware import ToolCallLimitMiddleware
-from pydantic import BaseModel, ConfigDict, Field, RootModel, StringConstraints, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 ExecutionMode = Literal["react", "plan_execute"]
@@ -58,58 +57,4 @@ class StepExecutionRecord(BaseModel):
 
     step: PlanStep
     result: StepResultSubmission
-
-
-class ExecutionPlan(BaseModel):
-    """Initial ordered plan produced before step execution begins."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    steps: list[PlanStep] = Field(min_length=1)
-
-
-class CapabilityQueries(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    queries: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]] = Field(min_length=1)
-
-
-class InitialPlanningResult(RootModel[ExecutionPlan | CapabilityQueries]):
-    """Either a linear plan or the capability queries needed to make one."""
-
-
-class ContinuePlan(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    outcome: Literal["continue"]
-
-
-class RevisePlan(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    outcome: Literal["revise"]
-    remaining_steps: list[PlanStep] = Field(min_length=1)
-
-
-class FinishPlan(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    outcome: Literal["finish"]
-
-
-ReplanOutcome = Annotated[
-    ContinuePlan | RevisePlan | FinishPlan,
-    Field(discriminator="outcome"),
-]
-
-
-class ReplanDecision(RootModel[ReplanOutcome]):
-    """Mutually exclusive decision about the still-unexecuted plan."""
-
-
-class StepToolLimit(ToolCallLimitMiddleware):
-    def _matches_tool_filter(self, tool_call):
-        # In ToolStrategy the final structured response is encoded as a tool call,
-        # but the executor does not perform an external action to return its result.
-        return tool_call["name"] != StepResultSubmission.__name__
 
