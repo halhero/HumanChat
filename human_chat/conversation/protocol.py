@@ -1,5 +1,6 @@
 """Translate private LangGraph events into a stable browser-facing protocol."""
 
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from human_chat.conversation.models import (
@@ -13,7 +14,7 @@ from human_chat.conversation.models import (
 from human_chat.tool_review import LEGACY_SOURCE_REASON, redact_tool_arguments
 
 
-def extract_interrupt_payloads(update: dict) -> list[Any]:
+def _extract_interrupt_payloads(update: dict) -> list[Any]:
     interrupts = update.get("__interrupt__") or []
     if not isinstance(interrupts, (list, tuple)):
         interrupts = [interrupts]
@@ -31,7 +32,7 @@ def extract_interrupt_payloads(update: dict) -> list[Any]:
     return payloads
 
 
-def progress_event(
+def _progress_event(
     node_name: str,
     announced_stages: set[str],
 ) -> ConversationEvent | None:
@@ -78,6 +79,46 @@ def create_pending_review(payload: Any) -> PendingReview:
 
     raise ReviewDecisionError("暂不支持这种确认请求。")
 
+
+def relay_graph_events(
+    stream: Iterable[tuple[str, Any]],
+    emit: Callable[[ConversationEvent], None],
+) -> PendingReview | None:
+    """Translate one execution phase. A pending review pauses, not completes, the turn."""
+    review = None
+    speech_text = None
+    announced_stages: set[str] = set()
+    for mode, data in stream:
+        if mode == "custom" and isinstance(data, dict) and "speech_text" in data:
+            speech_text = data["speech_text"]
+            continue
+        if mode != "updates" or not isinstance(data, dict):
+            continue
+        payloads = _extract_interrupt_payloads(data)
+        if payloads:
+            review = create_pending_review(payloads[0])
+            continue
+        for node_name, update in data.items():
+            if not isinstance(update, dict):
+                continue
+            progress = _progress_event(node_name, announced_stages)
+            if progress is not None:
+                emit(progress)
+            if node_name == "finalize_reply" and update.get("assistant_text"):
+                emit(
+                    ConversationEvent(
+                        "message.completed",
+                        {
+                            "message": {
+                                "id": update["messages"][-1].id,
+                                "role": "assistant",
+                                "content": update["assistant_text"],
+                            },
+                            **({"speech_text": speech_text} if speech_text else {}),
+                        },
+                    )
+                )
+    return review
 
 def public_tool_item(item: PendingToolCall, availability: str | None = None) -> dict:
     data = {

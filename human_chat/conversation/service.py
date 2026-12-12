@@ -31,8 +31,7 @@ from human_chat.conversation.models import (
 )
 from human_chat.conversation.protocol import (
     create_pending_review,
-    extract_interrupt_payloads,
-    progress_event,
+    relay_graph_events,
     public_review,
     public_tool_item,
 )
@@ -403,42 +402,8 @@ class ConversationService:
                 control=control,
             )
         )
-        review = None
-        speech_text = None
-        announced_stages: set[str] = set()
-        for mode, data in stream:
-            if mode == "custom" and isinstance(data, dict) and "speech_text" in data:
-                speech_text = data["speech_text"]
-                continue
-            if mode != "updates" or not isinstance(data, dict):
-                continue
-            if control.drain_requested:
-                continue
-            payloads = extract_interrupt_payloads(data)
-            if payloads:
-                review = create_pending_review(payloads[0])
-                continue
-            for node_name, update in data.items():
-                if not isinstance(update, dict):
-                    continue
-                progress = progress_event(node_name, announced_stages)
-                if progress is not None:
-                    emit(progress)
-                if node_name == "finalize_reply" and update.get("assistant_text"):
-                    emit(
-                        ConversationEvent(
-                            "message.completed",
-                            {
-                                "message": {
-                                    "id": update["messages"][-1].id,
-                                    "role": "assistant",
-                                    "content": update["assistant_text"],
-                                },
-                                **({"speech_text": speech_text} if speech_text else {}),
-                            },
-                        )
-                    )
-        return review
+        # Keep draining the graph on cancellation without publishing further events.
+        return relay_graph_events((event for event in stream if not control.drain_requested), emit)
 
     async def _finish_turn(
         self,
