@@ -468,7 +468,7 @@ def test_guess_of_protected_name_neither_interrupts_nor_executes(monkeypatch):
 
 
 def test_loaded_tool_results_checked_before_next_model_request(monkeypatch):
-    from human_chat.request_budget import RequestBudgetError
+    from human_chat.context.budget import RequestBudgetError
 
     @tool
     def large() -> str:
@@ -607,7 +607,7 @@ def test_capability_queries_filter_hints_and_replan_scope(monkeypatch, outcome):
 
 
 def test_enlarged_planning_payload_fails_before_second_llm_call(monkeypatch):
-    from human_chat.request_budget import RequestBudgetError
+    from human_chat.context.budget import RequestBudgetError
 
     model = FakeChatModel([], [
         {"outcome": "resolved", "resolved_request": "test", "execution_mode": "plan_execute"},

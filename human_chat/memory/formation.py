@@ -6,7 +6,7 @@ from uuid import NAMESPACE_URL, uuid5
 from pydantic import BaseModel, ConfigDict, Field
 
 from human_chat.memory.models import Assertion, Evidence, Mutation, PatchField
-from human_chat.memory.tokens import structured_call
+from human_chat.memory.model_calls import structured_call
 from human_chat.messages import SourceBatch
 
 

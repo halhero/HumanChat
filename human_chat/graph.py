@@ -24,10 +24,11 @@ from human_chat.execution import (
     StepToolLimit,
 )
 from human_chat.logging_config import get_logger
-from human_chat.history import select_recent_turns
-from human_chat.llm import create_chat_model
+from human_chat.context.history import select_recent_turns
+from human_chat.llm import create_chat_model, non_reasoning_options
 from human_chat.memory.retrieval import MemoryRetriever
-from human_chat.memory.request import assemble_plan_request, assemble_request, context_references
+from human_chat.context.request import assemble_plan_request, assemble_react_request
+from human_chat.memory.references import context_references
 from human_chat.memory.service import MemoryService
 from human_chat.messages import SourceMessage, message_text, new_source
 from human_chat.request_understanding import invoke_request_understanding
@@ -213,7 +214,7 @@ def build_graph(
 
     def planning_call(state, prompt, payload, schema):
         messages = plan_messages(state, prompt, payload, [])
-        options = {"extra_body": {"enable_thinking": False}} if settings.llm_model.startswith("qwen") else {}
+        options = non_reasoning_options(settings)
         model = llm.with_structured_output(schema)
         return _structured_result(model.invoke(messages, **options), schema)
 
@@ -375,7 +376,7 @@ def build_graph(
         return {"assistant_text": message_text(response)}
 
     def build_react_messages(state, current, tools):
-        conversation, diagnostics = assemble_request(_build_system_prompt(active_character, state.resolved_request), state.messages,
+        conversation, diagnostics = assemble_react_request(_build_system_prompt(active_character, state.resolved_request), state.messages,
             current, state.memory_context, memory_service, tools, settings)
         if diagnostics:
             logger.info("Memory context diagnostics: %s", diagnostics)
@@ -392,7 +393,7 @@ def build_graph(
             if voice.text_lang != active_character.reply_language:
                 try:
                     # Qwen can spend the entire output budget reasoning before emitting a script.
-                    options = {"extra_body": {"enable_thinking": False}} if settings.llm_model.startswith("qwen") else {}
+                    options = non_reasoning_options(settings)
                     response = llm.invoke([
                         SystemMessage(content=(
                             f"把下条消息忠实转换为 {voice.text_lang} 的同义朗读稿。"

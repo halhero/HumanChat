@@ -22,7 +22,7 @@ from human_chat.logging_config import get_logger
 from human_chat.memory.context import MemoryContextBuilder
 from human_chat.memory.formation import MemoryFormation
 from human_chat.memory.jobs import MemoryJobs, MemoryWorker
-from human_chat.history import select_recent_turns
+from human_chat.context.history import select_recent_turns
 from human_chat.memory.resources import (
     MemoryResource,
     memory_sidecar_path,

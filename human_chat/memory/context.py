@@ -6,7 +6,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from human_chat.logging_config import get_logger
-from human_chat.memory.tokens import MemoryBudgetError, structured_call
+from human_chat.memory.model_calls import MemoryBudgetError, structured_call
 
 logger = get_logger(__name__)
 

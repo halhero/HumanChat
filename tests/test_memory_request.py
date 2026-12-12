@@ -6,8 +6,8 @@ import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 
 import human_chat.graph as graph_module
-import human_chat.history as history_module
-from human_chat.history import select_recent_turns
+import human_chat.context.history as history_module
+from human_chat.context.history import select_recent_turns
 from human_chat.config import Settings
 from human_chat.memory.context import (
     Applicability,
@@ -17,14 +17,11 @@ from human_chat.memory.context import (
 from human_chat.memory.index_store import SqliteMemoryIndexStore
 from human_chat.memory.models import Assertion, MemoryItem, MemoryVersion
 from human_chat.memory.repository import SqliteMemoryRepository
-from human_chat.memory.request import (
-    assemble_plan_request,
-    assemble_request,
-    context_references,
-)
+from human_chat.context.request import assemble_plan_request, assemble_react_request
+from human_chat.memory.references import context_references
 from human_chat.memory.retrieval import MemoryRetriever
 from human_chat.memory.service import LongTermMemoryService
-from human_chat.request_budget import RequestBudgetError
+from human_chat.context.budget import RequestBudgetError
 from human_chat.token_count import payload_tokens
 from human_chat.tool_registry import ToolRegistry
 from tests.model_fakes import FakeChatModel
@@ -132,17 +129,17 @@ def test_request_rereads_deletion_and_counts_whole_request(tmp_path):
         purpose="guidance", decision="needed")]))
     refs = context_references(MemoryContextBuilder(MemoryRetriever(search), model, Settings()).build("代码审查", []))
     settings = Settings(chat_context_tokens=4000, chat_output_tokens=512)
-    messages, _ = assemble_request("system", [], [HumanMessage(content="代码审查")], refs, service, [], settings)
+    messages, _ = assemble_react_request("system", [], [HumanMessage(content="代码审查")], refs, service, [], settings)
     assert memory.text in messages[0].content
     assert payload_tokens({"messages": [m.model_dump(mode="json") for m in messages], "tools": []}) + 128 <= 3488
     assert service.apply(operation("delete", second=2, kind="delete", target=memory)).outcome == "applied"
-    messages, diagnostics = assemble_request("system", [], [HumanMessage(content="代码审查")], refs, service, [], settings)
+    messages, diagnostics = assemble_react_request("system", [], [HumanMessage(content="代码审查")], refs, service, [], settings)
     assert memory.text not in messages[0].content and "context_changed_since_selection" in diagnostics
     plan, diagnostics = assemble_plan_request("plan", {"resolved_request": "代码审查"}, refs, service, [], settings)
     assert json.loads(plan[-1].content)["memory_context"] == []
     assert "context_changed_since_selection" in diagnostics
     with pytest.raises(RequestBudgetError):
-        assemble_request("system", [], [HumanMessage(content="非常长的问题" * 3000)], {}, service, [], settings)
+        assemble_react_request("system", [], [HumanMessage(content="非常长的问题" * 3000)], {}, service, [], settings)
 
 
 def test_plan_budgets_the_canonical_body_as_a_whole_bundle():
@@ -181,7 +178,7 @@ def test_request_reads_current_and_historical_versions_from_canonical_item():
     )
     settings = Settings(chat_context_tokens=4000, chat_output_tokens=512)
 
-    current_messages, _ = assemble_request(
+    current_messages, _ = assemble_react_request(
         "system", [], [HumanMessage(content="进度")],
         reference(item, "project@2"), ItemService(item), [], settings,
     )
@@ -197,7 +194,7 @@ def test_request_reads_current_and_historical_versions_from_canonical_item():
         "purpose": "guidance",
     }]
 
-    history_messages, _ = assemble_request(
+    history_messages, _ = assemble_react_request(
         "system", [], [HumanMessage(content="之前是什么阶段")],
         reference(item, "project@1", purpose="history"), ItemService(item), [], settings,
     )
@@ -249,7 +246,7 @@ def test_request_discards_changed_or_unusable_selected_versions(
     ).model_copy(update=item_update)
     purpose = "history" if selected_id == "project@1" else "guidance"
 
-    messages, diagnostics = assemble_request(
+    messages, diagnostics = assemble_react_request(
         "system", [], [HumanMessage(content="进度")],
         reference(
             item,
