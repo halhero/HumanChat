@@ -22,6 +22,14 @@ interface ApiErrorEnvelope {
   };
 }
 
+export function errorMessage(reason: unknown): string {
+  return reason instanceof Error ? reason.message : "请求未能完成，请稍后重试。";
+}
+
+export function isAbortError(reason: unknown): boolean {
+  return reason instanceof DOMException && reason.name === "AbortError";
+}
+
 export class ApiError extends Error {
   constructor(
     message: string,
@@ -248,8 +256,7 @@ function parseEvent(block: string): ConversationEvent | null {
   if (dataLines.length === 0) {
     return null;
   }
-  const data = JSON.parse(dataLines.join("\n")) as Record<string, unknown>;
-  return { type, data };
+  return { type, data: JSON.parse(dataLines.join("\n")) } as ConversationEvent;
 }
 
 function findEventBoundary(

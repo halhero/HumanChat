@@ -64,10 +64,14 @@ export interface TurnSnapshot {
   review: ReviewRequest | null;
 }
 
-export interface ConversationEvent {
-  type: string;
-  data: Record<string, unknown>;
-}
+export type ConversationEvent =
+  | { type: "turn.started" | "turn.resumed"; data: { turn_id: string; session_id: string } }
+  | { type: "turn.progress"; data: ProgressEvent }
+  | { type: "message.completed"; data: CompletedMessageEvent }
+  | { type: "review.required"; data: ReviewRequest & { turn_id: string } }
+  | { type: "turn.cancelled" | "turn.completed"; data: { turn_id: string } }
+  | { type: "turn.failed"; data: { turn_id: string; message: string } }
+  | { type: "heartbeat"; data: { time: string } };
 
 export interface CompletedMessageEvent {
   message: ChatMessage;
