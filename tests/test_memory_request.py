@@ -8,6 +8,7 @@ from langchain_core.messages import AIMessage, HumanMessage
 import human_chat.graph as graph_module
 import human_chat.context.history as history_module
 from human_chat.context.history import select_recent_turns
+from human_chat.character import Character
 from human_chat.config import Settings
 from human_chat.memory.context import (
     Applicability,
@@ -274,6 +275,7 @@ def test_selected_memory_reaches_real_graph_model_input(monkeypatch, tmp_path):
     retriever = MemoryRetriever(search)
     graph = graph_module.build_graph(
         settings,
+        character=Character(id="test", name="Test", system_prompt="Test.", reply_language="zh"),
         memory_service=service,
         memory_retriever=retriever,
         tool_registry=ToolRegistry(),

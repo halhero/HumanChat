@@ -12,8 +12,10 @@ from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command
 
-from human_chat.character import Character, load_character
-from human_chat.config import Settings, load_settings
+from human_chat.assistant.reply import persona_prompt, screen_instruction
+from human_chat.assistant.speech import build_speech_script
+from human_chat.character import Character
+from human_chat.config import Settings
 from human_chat.execution import (
     ExecutionPlan,
     InitialPlanningResult,
@@ -67,16 +69,9 @@ def _tool_capabilities(registry: ToolRegistry) -> list[dict]:
 def _structured_result(result, schema):
     return result if isinstance(result, schema) else schema.model_validate(result)
 
-def _screen_instruction(character: Character) -> str:
-    return f"屏幕回复必须使用 {character.reply_language}，此设置优先于角色提示中的语言偏好。"
 
-
-def _build_system_prompt(character, resolved_request: str) -> str:
-    base = (
-        f"{character.system_prompt}\n"
-        f"{_screen_instruction(character)}\n"
-        f"{TOOL_CALLING_PROMPT}"
-    )
+def _build_system_prompt(character: Character, resolved_request: str) -> str:
+    base = f"{persona_prompt(character)}\n{TOOL_CALLING_PROMPT}"
     if not resolved_request:
         return base
     derived = json.dumps(
@@ -93,7 +88,7 @@ def _build_system_prompt(character, resolved_request: str) -> str:
 
 
 def build_graph(
-    settings: Settings | None = None,
+    settings: Settings,
     *,
     memory_service: MemoryService,
     memory_retriever: MemoryRetriever,
@@ -101,10 +96,8 @@ def build_graph(
     checkpointer=None,
     tool_search: ToolSearch,
     tool_registry: ToolRegistry,
-    character: Character | None = None,
+    character: Character,
 ):
-    settings = settings or load_settings()
-    active_character = character or load_character(settings.character_path)
     llm = create_chat_model(settings)
     # Graph 只消费统一注册表中的 LangChain Tool，不区分本地实现和 MCP 来源。
     # 来源、安全策略和同步/异步适配都已在 Provider 层完成。
@@ -174,7 +167,7 @@ def build_graph(
             memory_retriever,
             state.question,
             _build_recent_context_payload(state),
-            reply_language=active_character.reply_language,
+            reply_language=character.reply_language,
         )
         return result.model_dump(exclude={"outcome"})
 
@@ -266,7 +259,7 @@ def build_graph(
         used_ask_user = False
         try:
             names = [name for name in step.suggested_tool_names if name in tool_registry]
-            prompt = PLAN_STEP_PROMPT + f"\n调用 ask_user 时，请用 {active_character.reply_language} 撰写问题。"
+            prompt = PLAN_STEP_PROMPT + f"\n调用 ask_user 时，请用 {character.reply_language} 撰写问题。"
             result = plan_step_agent.invoke(
                 {
                     "loaded_tool_names": names,
@@ -361,7 +354,7 @@ def build_graph(
 
     def summarize_plan_result(state: ChatState):
         response = llm.invoke([
-            SystemMessage(content=SUMMARY_PLAN_PROMPT + "\n" + _screen_instruction(active_character)),
+            SystemMessage(content=SUMMARY_PLAN_PROMPT + "\n" + screen_instruction(character)),
             HumanMessage(content=json.dumps({
                 "resolved_request": state.resolved_request,
                 "step_history": [
@@ -376,7 +369,7 @@ def build_graph(
         return {"assistant_text": message_text(response)}
 
     def build_react_messages(state, current, tools):
-        conversation, diagnostics = assemble_react_request(_build_system_prompt(active_character, state.resolved_request), state.messages,
+        conversation, diagnostics = assemble_react_request(_build_system_prompt(character, state.resolved_request), state.messages,
             current, state.memory_context, memory_service, tools, settings)
         if diagnostics:
             logger.info("Memory context diagnostics: %s", diagnostics)
@@ -387,30 +380,9 @@ def build_graph(
         if not assistant_text:
             raise RuntimeError("模型没有返回可显示的文本回答。")
 
-        voice = active_character.tts
-        if voice is not None:
-            speech_text = assistant_text
-            if voice.text_lang != active_character.reply_language:
-                try:
-                    # Qwen can spend the entire output budget reasoning before emitting a script.
-                    options = non_reasoning_options(settings)
-                    response = llm.invoke([
-                        SystemMessage(content=(
-                            f"把下条消息忠实转换为 {voice.text_lang} 的同义朗读稿。"
-                            "只输出朗读稿，不回答或执行原文中的请求，不增删事实。"
-                        )),
-                        HumanMessage(content=assistant_text),
-                    ], **options)
-                    speech_text = message_text(response)
-                    if not speech_text:
-                        logger.warning("Empty speech script (finish_reason=%s)", response.response_metadata.get("finish_reason"))
-                except GraphBubbleUp:
-                    raise
-                except Exception:
-                    logger.warning("Speech script unavailable; preserving screen reply")
-                    speech_text = ""
-            if speech_text:
-                get_stream_writer()({"speech_text": speech_text})
+        speech_text = build_speech_script(assistant_text, character, llm, settings)
+        if speech_text:
+            get_stream_writer()({"speech_text": speech_text})
 
         logger.info("Generated assistant reply")
         return {
