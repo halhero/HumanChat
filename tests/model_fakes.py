@@ -23,7 +23,7 @@ class FakeChatModel:
 
     def bind_tools(self, tools, **kwargs):
         self.bound_tools = list(tools)
-        self.visible_tools.append([t.name for t in tools])
+        self.visible_tools.append([t["function"]["name"] if isinstance(t, dict) else t.name for t in tools])
         return self
 
     def invoke(self, messages, config=None, **kwargs):
