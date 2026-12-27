@@ -27,6 +27,7 @@ class RegisteredTool:
     policy: ToolPolicy = ToolPolicy()
     execution_mode: Literal["host", "sandbox", "mcp_stdio", "mcp_remote"] = "host"
     original_name: str | None = None
+    model_schema: dict | None = None
 
     @property
     def name(self) -> str:

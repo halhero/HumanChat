@@ -8,6 +8,7 @@ from langchain.agents.middleware import AgentMiddleware, AgentState
 from langchain.agents.middleware.types import ExtendedModelResponse
 from langchain.tools import ToolRuntime, tool
 from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.utils.function_calling import convert_to_openai_tool
 from langgraph.types import Command
 
 from human_chat.context.budget import check_request_budget
@@ -58,7 +59,8 @@ class ToolDiscovery(AgentMiddleware):
                    if n in self.registry}
         tools = [*request.tools, *(entry.tool for entry in visible.values())]
         messages = ([request.system_message] if request.system_message else []) + request.messages
-        check_request_budget(messages, tools, self.settings)
+        check_request_budget(messages, [convert_to_openai_tool(t) for t in tools], self.settings,
+                             response_format=request.response_format)
         response = handler(request.override(tools=tools))
         # Bind only this model response's actual calls, before quota checks or an interrupt can replay.
         bindings = {call["id"]: {"source": entry.source, **asdict(entry.policy)}

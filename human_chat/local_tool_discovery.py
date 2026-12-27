@@ -12,6 +12,7 @@ from langchain_core.tools import BaseTool, StructuredTool
 from human_chat import local_tools
 from human_chat.logging_config import get_logger
 from human_chat.tool_registry import RegisteredTool, ToolPolicy
+from human_chat.tool_schema import builtin_schema
 
 
 logger = get_logger(__name__)
@@ -78,7 +79,8 @@ def _bind_sandbox_entry(tool: StructuredTool, execute: Callable) -> RegisteredTo
 
     # Preserve the business schema, but never leave a direct async path to the host function.
     bound = tool.model_copy(update={"func": invoke, "coroutine": None})
-    return RegisteredTool(bound, "builtin", _local_policy(tool), execution_mode="sandbox")
+    return RegisteredTool(bound, "builtin", _local_policy(tool), execution_mode="sandbox",
+                          model_schema=builtin_schema(bound))
 
 
 def bind_builtin_tools(

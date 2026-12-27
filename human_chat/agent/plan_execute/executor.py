@@ -5,6 +5,7 @@ from langchain.agents.middleware import ToolCallLimitMiddleware
 from langchain.agents.middleware.tool_call_limit import ToolCallLimitExceededError
 from langchain_core.messages import AIMessage
 from langchain_core.runnables import RunnableConfig
+from langchain_core.utils.function_calling import convert_to_openai_tool
 from langgraph.errors import GraphBubbleUp
 
 from human_chat.agent.plan_execute.prompts import PLAN_STEP_PROMPT
@@ -56,7 +57,9 @@ def build_step_node(llm, settings, base_tools, tool_registry, memory_service, re
             prompt = PLAN_STEP_PROMPT + f"\n调用 ask_user 时，请用 {reply_language} 撰写问题。"
             tools = [*base_tools, *(tool_registry.get_tool(name) for name in names)]
             messages, diagnostics = assemble_plan_request(
-                prompt, payload, state.memory_context, memory_service, tools, settings,
+                prompt, payload, state.memory_context, memory_service,
+                [convert_to_openai_tool(tool) for tool in tools], settings,
+                response_format=StepResultSubmission,
             )
             if diagnostics:
                 logger.info("Memory context diagnostics: %s", diagnostics)

@@ -5,6 +5,7 @@ import json
 from langchain.agents import create_agent
 from langchain.agents.middleware import ToolCallLimitMiddleware
 from langchain_core.runnables import RunnableConfig
+from langchain_core.utils.function_calling import convert_to_openai_tool
 
 from human_chat.agent.state import ChatState
 from human_chat.context.request import assemble_react_request
@@ -67,7 +68,7 @@ def build_react_node(llm, settings, base_tools, tool_registry, memory_service, p
             [SourceMessage.model_validate(state.input_source).to_message()],
             state.memory_context,
             memory_service,
-            base_tools,
+            [convert_to_openai_tool(tool) for tool in base_tools],
             settings,
         )
         if diagnostics:
