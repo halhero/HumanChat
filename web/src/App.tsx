@@ -60,7 +60,7 @@ function Workspace({ snapshot, onSaved }: {snapshot: SettingsSnapshot | null; on
     sessionReady, submit, cancel, submitReview,
   } = useConversation({
     activeSessionId,
-    inputBlocked: voice.recording || voice.transcribing,
+    inputBlocked: loadingSessions || voice.recording || voice.transcribing,
     refreshSessions,
     setError,
     setDraft,

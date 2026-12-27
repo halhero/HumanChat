@@ -10,7 +10,9 @@ from human_chat.api.models import (
     SessionListResponse,
     SessionSummary,
 )
+from human_chat.application import SessionCreationError
 from human_chat.session_models import SessionRecord
+from human_chat.session_workspace import WorkspaceError
 
 
 router = APIRouter(prefix="/sessions", tags=["sessions"])
@@ -37,7 +39,10 @@ def list_sessions(
 def create_session(
     application: HumanChatApplicationDependency,
 ) -> SessionSummary:
-    return _session_summary(application.create_session())
+    try:
+        return _session_summary(application.create_session())
+    except (WorkspaceError, SessionCreationError) as exc:
+        raise ApiError(500, "session_creation_failed", f"新建对话失败。{exc}") from exc
 
 
 @router.get("/{session_id}", response_model=SessionDetailResponse)

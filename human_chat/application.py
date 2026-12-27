@@ -22,6 +22,7 @@ from human_chat.memory.worker import MemoryWorker, open_memory_worker
 from human_chat.messages import message_text, new_source
 from human_chat.session_models import SessionRecord, now_local
 from human_chat.session_repository import JsonSessionRepository, SessionRepository
+from human_chat.session_workspace import create_workspace, discard_empty_workspace
 from human_chat.tool_registry import ToolRegistry
 from human_chat.tool_resources import open_tool_registry
 from human_chat.tool_search import ToolSearch
@@ -34,6 +35,10 @@ from human_chat.voice import (
 )
 
 logger = get_logger(__name__)
+
+
+class SessionCreationError(Exception):
+    """The new session could not be persisted."""
 
 
 @dataclass(frozen=True)
@@ -150,7 +155,19 @@ class HumanChatApplication:
         return service.synthesize(text, voice_config)
 
     def create_session(self) -> SessionRecord:
-        return self._sessions.create(checkpoint_backend=self._checkpoint.backend)
+        session = SessionRecord.create()
+        session.checkpoint_backend = self._checkpoint.backend
+        workspace = create_workspace(session.id)
+        try:
+            self._sessions.save(session)
+        except OSError as exc:
+            logger.exception("Cannot save new session %s", session.id)
+            discard_empty_workspace(workspace)
+            raise SessionCreationError(
+                f"无法在 {self._settings.session_dir} 保存会话记录：{exc.strerror}。"
+                "请检查写入权限和磁盘空间后再次点击“新建对话”。"
+            ) from exc
+        return session
 
     def get_session(self, session_id: str) -> SessionRecord:
         return self._sessions.load(session_id)

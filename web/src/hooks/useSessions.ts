@@ -41,6 +41,7 @@ export function useSessions(setError: (message: string | null) => void) {
   };
 
   const createAndSelect = async () => {
+    setLoadingSessions(true);
     setError(null);
     try {
       const session = await createSession();
@@ -53,6 +54,8 @@ export function useSessions(setError: (message: string | null) => void) {
     } catch (reason) {
       setError(errorMessage(reason));
       return false;
+    } finally {
+      setLoadingSessions(false);
     }
   };
 

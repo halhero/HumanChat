@@ -4,13 +4,13 @@ from pathlib import Path
 from typing import Protocol
 from uuid import uuid4
 
+from human_chat.logging_config import get_logger
 from human_chat.session_models import SessionRecord
+
+logger = get_logger(__name__)
 
 
 class SessionRepository(Protocol):
-    def create(self, *, checkpoint_backend: str = "pending") -> SessionRecord:
-        ...
-
     def load(self, session_id: str) -> SessionRecord:
         ...
 
@@ -28,12 +28,6 @@ class JsonSessionRepository:
     def __init__(self, directory: Path):
         self.directory = directory
 
-    def create(self, *, checkpoint_backend: str = "pending") -> SessionRecord:
-        session = SessionRecord.create()
-        session.checkpoint_backend = checkpoint_backend
-        self.save(session)
-        return session
-
     def load(self, session_id: str) -> SessionRecord:
         path = self._session_path(session_id)
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -50,8 +44,12 @@ class JsonSessionRepository:
                 encoding="utf-8",
             )
             temporary_path.replace(path)
-        finally:
-            temporary_path.unlink(missing_ok=True)
+        except OSError:
+            try:
+                temporary_path.unlink(missing_ok=True)
+            except OSError:
+                logger.exception("Cannot clean up temporary session record %s", temporary_path)
+            raise
 
     def list_recent(self, limit: int = 10) -> list[SessionRecord]:
         if limit <= 0 or not self.directory.exists():

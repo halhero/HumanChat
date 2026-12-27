@@ -1,0 +1,38 @@
+"""Windows directories for user files, separate from session metadata."""
+
+import os
+from pathlib import Path
+
+from human_chat.logging_config import get_logger
+
+logger = get_logger(__name__)
+
+
+class WorkspaceError(Exception):
+    """The session's working directory cannot be used."""
+
+
+def workspace_path(session_id: str) -> Path:
+    local = os.environ.get("LOCALAPPDATA")
+    if not local or not Path(local).is_absolute():
+        raise WorkspaceError("无法定位工作目录。请检查 Windows 本地应用数据目录 LOCALAPPDATA。")
+    return Path(local) / "HumanChat" / "workspaces" / session_id
+
+
+def create_workspace(session_id: str) -> Path:
+    path = workspace_path(session_id)
+    try:
+        path.mkdir(parents=True)
+    except OSError as exc:
+        logger.exception("Cannot create session workspace %s", path)
+        raise WorkspaceError(
+            f"无法创建工作目录 {path}：{exc.strerror}。请检查路径和写入权限后再次点击“新建对话”。"
+        ) from exc
+    return path
+
+
+def discard_empty_workspace(path: Path) -> None:
+    try:
+        path.rmdir()
+    except OSError:
+        logger.exception("Could not remove newly created session workspace %s", path)
