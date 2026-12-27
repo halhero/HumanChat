@@ -12,6 +12,7 @@ from langchain_core.tools import tool
 import human_chat.application as application_module
 import human_chat.agent.graph as graph_module
 import human_chat.mcp_provider as mcp
+import human_chat.tool_resources as tool_resources
 from human_chat.api.app import create_api
 from tests.application_settings import isolated_settings
 from human_chat.tool_registry import RegisteredTool, ToolPolicy, ToolRegistry
@@ -99,16 +100,14 @@ def test_mcp_review_reopens_from_sqlite_and_resumes_only_original_calls(monkeypa
             return owner
         return run
 
-    sources = ("docs", "docs_search", "audit")
+    sources = ("docs", "audit")
     finished = {n: Event() for n in sources}
     release = Event()
     restarted = False
     attempts = []
     async def fetch(self, name, connection, client):
         if name == "audit":
-            return [proxy("audit_send", "audit")]
-        if name == "docs_search":
-            return [proxy("docs_search_files", "wrong")] if restarted and outcome in {"collision", "legacy", "mixed"} else []
+            return [proxy("send", "audit")]
         if restarted:
             attempts.append(name)
             assert await asyncio.to_thread(release.wait, 10)
@@ -116,7 +115,7 @@ def test_mcp_review_reopens_from_sqlite_and_resumes_only_original_calls(monkeypa
                 raise ConnectionError("fixture offline")
             if outcome == "missing":
                 return []
-        return [proxy("docs_search_files", "docs")]
+        return [proxy("search_files", "docs")]
 
     finish = ToolRegistry.clear_pending_source
     def observe(registry, source):
@@ -163,12 +162,17 @@ def test_mcp_review_reopens_from_sqlite_and_resumes_only_original_calls(monkeypa
             None if outcome in {"legacy", "mixed"} else "mcp:docs", None if outcome == "legacy" else "mcp:audit"]
         assert not executed
     restarted = True
+    if outcome in {"collision", "legacy", "mixed"}:
+        # Ambiguous MCP prefixes now get distinct names. Use a real registry-key
+        # collision with a different source to retain the restart protection test.
+        monkeypatch.setattr(tool_resources, "discover_local_tools", lambda: [
+            RegisteredTool(proxy("docs_search_files", "wrong"), "local_project")])
     for event in finished.values():
         event.clear()
     with client() as http:
         try:
             assert http.post("/api/v1/settings/start").is_success
-            assert finished["audit"].wait(3) and finished["docs_search"].wait(3)
+            assert finished["audit"].wait(3)
             pending = http.get(f"/api/v1/sessions/{sid}/turn").json()
             first, other = pending["review"]["items"]
             legacy_item = outcome in {"legacy", "mixed"}

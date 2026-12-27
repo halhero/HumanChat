@@ -1,11 +1,13 @@
 """Discover declarations in the project's own preset package, once at startup."""
 
 import ast
-from collections.abc import Mapping
+from collections.abc import Callable, Iterable, Mapping
 from importlib import import_module
 from pathlib import Path
 
-from langchain_core.tools import BaseTool
+from langchain.tools import ToolRuntime
+from langchain_core.messages import ToolMessage
+from langchain_core.tools import BaseTool, StructuredTool
 
 from human_chat import local_tools
 from human_chat.logging_config import get_logger
@@ -57,6 +59,36 @@ def _local_policy(tool: BaseTool) -> ToolPolicy:
         if not isinstance(value, bool):
             raise ValueError(f"humanchat_policy.{key} must be a boolean")
     return ToolPolicy(**fields)
+
+
+def _bind_sandbox_entry(tool: StructuredTool, execute: Callable) -> RegisteredTool:
+    name = tool.name
+
+    def invoke(runtime: ToolRuntime, **arguments):
+        record = runtime.state["tool_call_states"][runtime.tool_call_id]
+        policy = record.get("effective_policy")
+        if policy is None:
+            return ToolMessage(content="缺少本次调用的生效权限，未执行。", status="error",
+                               name=name, tool_call_id=runtime.tool_call_id)
+        if name != "shell":
+            arguments["path"] = record["resolved_path"]
+        if name == "write":
+            arguments["write_operation"] = record["write_operation"]
+        return execute(name, arguments, policy, runtime.context["work_dir"])
+
+    # Preserve the business schema, but never leave a direct async path to the host function.
+    bound = tool.model_copy(update={"func": invoke, "coroutine": None})
+    return RegisteredTool(bound, "builtin", _local_policy(tool), execution_mode="sandbox")
+
+
+def bind_builtin_tools(
+    ask_user: StructuredTool, restricted: Iterable[StructuredTool], execute: Callable,
+) -> list[RegisteredTool]:
+    """Bind trusted declarations before publication, without starting a process."""
+    return [
+        RegisteredTool(ask_user, "builtin", ToolPolicy(requires_confirmation=False)),
+        *(_bind_sandbox_entry(tool, execute) for tool in restricted),
+    ]
 
 
 def discover_local_tools() -> list[RegisteredTool]:

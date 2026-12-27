@@ -10,6 +10,9 @@ Graph 只依赖 ``ToolRegistry``，因此不会感知一个工具来自本地代
 """
 
 import asyncio
+import hashlib
+import json
+import re
 import threading
 from collections import Counter
 from collections.abc import Awaitable
@@ -26,10 +29,23 @@ from human_chat.mcp_config import (
     McpServerConfig,
     resolve_mcp_connection,
 )
-from human_chat.tool_registry import RegisteredTool, ToolPolicy, ToolRegistry
+from human_chat.tool_registry import INTERNAL_TOOL_NAMES, RegisteredTool, ToolPolicy, ToolRegistry
 
 
 logger = get_logger(__name__)
+
+
+def _registration_name(server: str, original: str) -> str:
+    """Keep ordinary names stable; encode ambiguous identities before publication."""
+    name = f"{server}_{original}"
+    if ("_" not in server and "__" not in name and name not in INTERNAL_TOOL_NAMES
+            and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name)):
+        return name
+    identity = json.dumps([server, original], ensure_ascii=False, separators=(",", ":"))
+    suffix = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
+    readable = re.sub(r"[^A-Za-z0-9_-]", "_", name)[:46]
+    return f"{readable}__{suffix}"
+
 
 class McpDependencyError(RuntimeError):
     """启用了 MCP，但官方 LangChain MCP Adapter 依赖不可用。"""
@@ -241,26 +257,21 @@ class McpToolProvider:
         同步调用入口和最终安全策略。
         """
 
-        # Adapter 为避免跨 Server 重名，在暴露给模型的名称前添加 Server 前缀；
-        # 用户配置仍使用 Server 原始工具名，所以校验和策略匹配前需要去掉前缀。
-        named = []
-        for tool in tools:
-            try:
-                original = self._original_tool_name(server_name, tool.name)
-            except ValueError as exc:
-                logger.warning("Skipping MCP tool %r from %s: %s", tool.name, server_name, exc)
-                continue
-            named.append((original, tool))
-        counts = Counter(name for name, _ in named)
+        counts = Counter(tool.name for tool in tools)
         self._validate_tool_references(server_name, server, set(counts))
         for original, count in counts.items():
             if count > 1:
-                logger.warning("MCP %s: original name %r (registered name %s_%s) occurred %d times; "
+                logger.warning("MCP %s: original name %r (registered name %s) occurred %d times; "
                                "skipping all because the remote calls share the same address",
-                               server_name, original, server_name, original, count)
+                               server_name, original, _registration_name(server_name, original), count)
 
         registrations = []
-        for original_name, tool in named:
+        mode = "mcp_stdio" if server.connection["transport"].strip().lower() == "stdio" else "mcp_remote"
+        for tool in tools:
+            original_name = tool.name
+            if not original_name.strip():
+                logger.warning("Skipping MCP tool from %s: empty original name", server_name)
+                continue
             if counts[original_name] > 1:
                 continue
             if server.include_tools and original_name not in server.include_tools:
@@ -270,6 +281,16 @@ class McpToolProvider:
                 logger.info("Skipping %s:%s: excluded", server_name, original_name)
                 continue
 
+            schema = tool.args_schema
+            fields = schema.get("properties", {}) if isinstance(schema, dict) else schema.model_fields
+            conflicts = {"runtime", "config", "run_manager"}.intersection(fields)
+            if conflicts:
+                logger.warning("Skipping MCP %s:%s: top-level parameters %s conflict with framework injection",
+                               server_name, original_name, ", ".join(sorted(conflicts)))
+                continue
+
+            # The adapter's coroutine still addresses the original MCP name.
+            tool = tool.model_copy(update={"name": _registration_name(server_name, original_name)})
             # tool_timeout_seconds 同样是配置字段。它会被同步入口捕获，之后这个
             # 工具每次被 ToolNode 调用时，都以该值限制最长执行时间。
             self._add_sync_entrypoint(
@@ -282,6 +303,8 @@ class McpToolProvider:
                 RegisteredTool(
                     tool=tool,
                     source=f"mcp:{server_name}",
+                    original_name=original_name,
+                    execution_mode=mode,
                     # Neither a service override nor readOnlyHint authorizes an MCP call.
                     policy=ToolPolicy(requires_confirmation=True),
                 )
@@ -298,8 +321,8 @@ class McpToolProvider:
 
         client = client_class(
             {server_name: connection},
-            # 先使用服务前缀区分工具。最终名仍可能冲突，由共享目录裁决。
-            tool_name_prefix=True,
+            # Keep the wire name until filtering and validation are complete.
+            tool_name_prefix=False,
             # Server 返回的业务错误作为 ToolMessage 交还给模型处理，不让一次远程
             # 工具失败直接终止整轮 Graph。
             handle_tool_errors=True,
@@ -340,17 +363,6 @@ class McpToolProvider:
         tool.func = invoke_sync
 
     @staticmethod
-    def _original_tool_name(server_name: str, prefixed_name: str) -> str:
-        """从注册名称中移除当前 Server 前缀，并校验 Adapter 契约。"""
-
-        prefix = f"{server_name}_"
-        if not prefixed_name.startswith(prefix) or not prefixed_name[len(prefix):].strip():
-            raise ValueError(
-                f"MCP 工具未包含预期的 Server 前缀：{prefixed_name}"
-            )
-        return prefixed_name[len(prefix):]
-
-    @staticmethod
     def _validate_tool_references(
         server_name: str,
         server: McpServerConfig,
@@ -373,7 +385,6 @@ class McpToolProvider:
             raise RuntimeError(
                 f"MCP Server '{server_name}' 的配置引用了不存在的工具：{names}"
             )
-
 
 
 def _load_mcp_client_class():

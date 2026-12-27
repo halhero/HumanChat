@@ -2,13 +2,13 @@
 
 from dataclasses import dataclass
 from threading import Lock
-from typing import Any
+from typing import Any, Literal
 
 from human_chat.logging_config import get_logger
 
 
 logger = get_logger(__name__)
-_INTERNAL_TOOLS = {
+INTERNAL_TOOL_NAMES = {
     "ask_user": "request user input",
     "search_tools": "search the business tool catalog",
     "StepResultSubmission": "submit the plan step result",
@@ -25,6 +25,8 @@ class RegisteredTool:
     tool: Any
     source: str
     policy: ToolPolicy = ToolPolicy()
+    execution_mode: Literal["host", "sandbox", "mcp_stdio", "mcp_remote"] = "host"
+    original_name: str | None = None
 
     @property
     def name(self) -> str:
@@ -49,8 +51,10 @@ class ToolRegistry:
             name = entry.name
             if not name or not name.strip():
                 reason = "empty name"
-            elif name in _INTERNAL_TOOLS:
-                reason = f"reserved tool name: {_INTERNAL_TOOLS[name]}"
+            elif name in INTERNAL_TOOL_NAMES and not (
+                name == "ask_user" and entry.source == "builtin" and entry.execution_mode == "host"
+            ):
+                reason = f"reserved tool name: {INTERNAL_TOOL_NAMES[name]}"
             elif not entry.description or not entry.description.strip():
                 reason = "empty description"
             else:
@@ -63,12 +67,14 @@ class ToolRegistry:
             for entry in valid:
                 name = entry.name
                 if name in self._by_name:
-                    duplicates.append((name, entry.source, self._by_name[name].source))
+                    duplicates.append((entry, self._by_name[name]))
                 else:
                     self._by_name[name] = entry
                     self._registrations.append(entry)
-        for name, source, winner in duplicates:
-            logger.warning("Skipping tool %r from %s: already registered by %s", name, source, winner)
+        for entry, winner in duplicates:
+            logger.warning("Skipping tool %r from %s (original %r): already registered by %s (original %r)",
+                           entry.name, entry.source, entry.original_name or entry.name,
+                           winner.source, winner.original_name or winner.name)
         return len(valid) - len(duplicates)
 
     def registrations(self) -> tuple[RegisteredTool, ...]:

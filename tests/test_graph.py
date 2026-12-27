@@ -118,7 +118,7 @@ def test_running_conversation_uses_late_mcp_tool_before_slow_server_finishes(mon
     slow_cancelled = Event()
     executed = []
 
-    @tool("docs_write")
+    @tool("write")
     def write(value: str) -> str:
         """Write a test document."""
         executed.append(value)
