@@ -11,6 +11,7 @@ from langchain_core.tools import BaseTool, StructuredTool
 
 from human_chat import local_tools
 from human_chat.logging_config import get_logger
+from human_chat.sandbox import SandboxError
 from human_chat.tool_registry import RegisteredTool, ToolPolicy
 from human_chat.tool_schema import builtin_schema
 
@@ -75,7 +76,10 @@ def _bind_sandbox_entry(tool: StructuredTool, execute: Callable) -> RegisteredTo
             arguments["path"] = record["resolved_path"]
         if name == "write":
             arguments["write_operation"] = record["write_operation"]
-        return execute(name, arguments, policy, runtime.context["work_dir"])
+        try:
+            return execute(name, arguments, policy, runtime.context["work_dir"])
+        except SandboxError as exc:
+            return ToolMessage(content=str(exc), status="error", name=name, tool_call_id=runtime.tool_call_id)
 
     # Preserve the business schema, but never leave a direct async path to the host function.
     bound = tool.model_copy(update={"func": invoke, "coroutine": None})
