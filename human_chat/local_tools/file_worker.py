@@ -54,7 +54,22 @@ def read(path: str, offset: int = 1, limit: int = MAX_ROWS) -> str:
         return _page((line.removesuffix("\r\n").removesuffix("\n") for line in stream), offset, limit)
 
 
-OPERATIONS = {"read": read}
+def write(path: str, content: str, write_operation: str = "") -> str:
+    """在指定路径新建 UTF-8 文件，或在用户批准覆盖时替换文件全文。"""
+    if write_operation not in {"create", "overwrite"}:
+        raise FileOperationError("NO_OPERATION", "未确认新建或覆盖方式，未执行。")
+    mode = "x" if write_operation == "create" else "w"
+    try:
+        with open(path, mode, encoding="utf-8", newline="") as stream:
+            stream.write(content)
+    except FileExistsError as exc:
+        raise FileOperationError("EXISTS", "文件已存在。本次只获准新建，未覆盖该文件。") from exc
+    except OSError as exc:
+        raise FileOperationError("WRITE_FAILED", f"写入失败：{exc}。无法确认文件是否已修改，请先检查文件内容。") from exc
+    return f"已{'新建' if mode == 'x' else '覆盖'}文件：{path}"
+
+
+OPERATIONS = {"read": read, "write": write}
 
 
 def main():

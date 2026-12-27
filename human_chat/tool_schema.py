@@ -47,6 +47,9 @@ def builtin_schema(tool) -> dict:
     schema = deepcopy(convert_to_openai_tool(tool))
     parameters = schema["function"]["parameters"]
     properties = parameters["properties"]
+    if tool.name == "write":
+        # The host supplies this from the approved call record, never from the model.
+        properties.pop("write_operation", None)
     if tool.name in FILE_TOOLS:
         properties["purpose"] = {"type": "string", "minLength": 1, "description": "本次文件操作的具体目的，不代表授权"}
         parameters.setdefault("required", []).append("purpose")

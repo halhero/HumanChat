@@ -6,8 +6,10 @@ import os
 import shutil
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
+from threading import Lock
 
 from human_chat.local_tools import file_worker
 from human_chat.tool_permissions import PermissionPolicy
@@ -15,6 +17,23 @@ from human_chat.tool_permissions import PermissionPolicy
 
 class SandboxError(Exception):
     """The executor failed, as distinct from a program reporting its own failure."""
+
+
+_active_paths: set[Path] = set()
+_paths_lock = Lock()
+
+
+@contextmanager
+def _claim_target(path: Path):
+    with _paths_lock:
+        if path in _active_paths:
+            raise SandboxError(f"目标文件正在被其他工具修改，本次操作未执行：{path}")
+        _active_paths.add(path)
+    try:
+        yield
+    finally:
+        with _paths_lock:
+            _active_paths.remove(path)
 
 
 def _filesystem(policy: PermissionPolicy, temp: Path) -> dict:
@@ -100,6 +119,12 @@ class SandboxExecutor:
         self.executable = executable
 
     def execute(self, tool_name: str, arguments: dict, policy: PermissionPolicy, work_dir: Path) -> str:
+        if tool_name == "write":
+            with _claim_target(Path(arguments["path"])):
+                return self._file(tool_name, arguments, policy, work_dir)
+        return self._file(tool_name, arguments, policy, work_dir)
+
+    def _file(self, tool_name, arguments, policy, work_dir):
         payload = json.dumps({"tool_name": tool_name, "arguments": arguments}, ensure_ascii=False)
         command = [sys.executable, "-I", "-X", "utf8", file_worker.__file__]
         result = self.run(command, policy, work_dir, stdin=payload.encode("utf-8"))
@@ -114,7 +139,8 @@ class SandboxExecutor:
                 error = reply["error"]
                 if error.get("message"):
                     raise SandboxError(f"{error['code']}：{error['message']}")
-        raise SandboxError(f"文件程序未返回可靠结果（退出码 {result.returncode}），无法确认读取内容。")
+        reason = "无法确认读取内容。" if tool_name == "read" else "无法确认文件是否已修改，请先检查文件内容。"
+        raise SandboxError(f"文件程序未返回可靠结果（退出码 {result.returncode}），{reason}")
 
     def run(self, command: list[str], policy: PermissionPolicy, work_dir: Path, *,
             stdin: bytes = b"", shell: bool = False) -> subprocess.CompletedProcess:
