@@ -1,0 +1,210 @@
+"""Resolve local targets and compare single-call requests with the host policy."""
+
+import ctypes
+import os
+import stat
+from dataclasses import dataclass, replace
+from pathlib import Path
+
+from human_chat.config import PROJECT_ROOT, Settings
+from human_chat.memory.resources import memory_sidecar_path
+
+
+_LEVELS = ("none", "read", "read_write")
+
+
+class PermissionDenied(ValueError):
+    """A request cannot be made safe by asking for confirmation."""
+
+
+def resolve_target(path: str, work_dir: Path | None = None) -> Path:
+    """Only file tool arguments have a base directory; explicit grants must be absolute."""
+    if not isinstance(path, str) or not path.strip() or "\0" in path:
+        raise PermissionDenied("文件路径无效")
+    target = Path(path)
+    if not target.is_absolute():
+        if work_dir is None or target.anchor:
+            raise PermissionDenied(f"需要完整的本地绝对路径：{path}")
+        target = work_dir / target
+    if os.name == "nt":
+        if target.drive.startswith("\\") or os.path.isreserved(target):
+            raise PermissionDenied(f"不是可确定的本地文件路径：{target}")
+        if ctypes.windll.kernel32.GetDriveTypeW(target.anchor) == 4:  # DRIVE_REMOTE
+            raise PermissionDenied(f"不能申请映射的网络路径：{target}")
+    return Path(os.path.normpath(target))
+
+
+@dataclass(frozen=True)
+class PathRule:
+    path: Path
+    access: str
+    max_access: str = "read_write"
+
+
+@dataclass(frozen=True)
+class PermissionPolicy:
+    rules: tuple[PathRule, ...]
+    denied: tuple[Path, ...]
+    # Under these roots only the listed subtrees are in scope. No session enumeration.
+    private_roots: tuple[tuple[Path, tuple[Path, ...]], ...] = ()
+    allow_public_egress: bool = False
+    public_egress: bool = False
+
+    def rule_for(self, target: Path) -> PathRule:
+        for path in self.denied:
+            if target.is_relative_to(path):
+                raise PermissionDenied(f"禁止访问：{target}")
+        for root, allowed in self.private_roots:
+            if target.is_relative_to(root) and not any(target.is_relative_to(p) for p in allowed):
+                raise PermissionDenied(f"不能访问其他会话或用户的目录：{target}")
+        for rule in self.rules:
+            if target.is_relative_to(rule.path):
+                return rule
+        return PathRule(Path(target.anchor), "read")
+
+
+def merge_rules(rules) -> tuple[PathRule, ...]:
+    """Intersect identical boundaries; keep even equal-valued child boundaries."""
+    merged = {}
+    for rule in rules:
+        path = resolve_target(str(rule.path))
+        if _LEVELS.index(rule.access) > _LEVELS.index(rule.max_access):
+            raise PermissionDenied(f"预设权限超过上限：{path}")
+        other = merged.get(path, rule)
+        merged[path] = PathRule(
+            path,
+            min(rule.access, other.access, key=_LEVELS.index),
+            min(rule.max_access, other.max_access, key=_LEVELS.index),
+        )
+    return tuple(sorted(merged.values(), key=lambda r: (-len(r.path.parts), r.path)))
+
+
+def builtin_policy(settings: Settings, work_dir: Path, *, shell: bool, temp_dir: Path | None = None) -> PermissionPolicy:
+    """No filesystem scan. The per-call temporary directory is known only at launch."""
+    home = Path.home()
+    local = Path(os.environ["LOCALAPPDATA"])
+    protected = [
+        PROJECT_ROOT / ".env", PROJECT_ROOT / "config", PROJECT_ROOT / "data",
+        settings.mcp_config_path, settings.character_path, settings.session_dir,
+        home / ".ssh", home / ".aws" / "credentials", home / ".azure",
+        local / "Google/Chrome/User Data", local / "Microsoft/Edge/User Data",
+        home / "AppData/Roaming/Mozilla/Firefox/Profiles",
+        local / "Microsoft/Credentials", home / "AppData/Roaming/Microsoft/Credentials",
+    ]
+    databases = (settings.memory_path, settings.checkpoint_path,
+                 memory_sidecar_path(settings.memory_path, "search"),
+                 memory_sidecar_path(settings.memory_path, "jobs"))
+    for db in databases:
+        protected.extend(Path(f"{db}{suffix}") for suffix in ("", "-wal", "-shm", "-journal"))
+    rules = [PathRule(work_dir, "read_write" if shell else "read")]
+    if temp_dir is not None:
+        rules.append(PathRule(temp_dir, "read_write"))
+    return PermissionPolicy(
+        rules=merge_rules(rules),
+        denied=tuple(Path(os.path.normpath(p)) for p in protected),
+        private_roots=((work_dir.parent, (work_dir,)), (home.parent, (home, home.parent / "Public"))),
+        allow_public_egress=shell,
+    )
+
+
+def _check_account_access(path: Path, access: str, directory: bool) -> None:
+    if os.name != "nt":
+        if not os.access(path, os.R_OK | (os.W_OK if access == "read_write" else 0)):
+            raise PermissionError
+        return
+    # Windows os.access ignores ACLs. OPEN_EXISTING never creates or truncates a target.
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    open_existing = kernel.CreateFileW
+    open_existing.restype = wintypes.HANDLE
+    open_existing.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                              wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    rights = 1  # FILE_READ_DATA or FILE_LIST_DIRECTORY
+    if access == "read_write":
+        rights |= 2  # FILE_WRITE_DATA or FILE_ADD_FILE
+    handle = open_existing(str(path), rights, 7, None, 3, 0x02000000 if directory else 0, None)
+    if handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    kernel.CloseHandle(wintypes.HANDLE(handle))
+
+
+def _target_scope(target: Path, access: str) -> str:
+    """Check the nearest existing ancestor without reading contents or creating anything."""
+    existing = target
+    try:
+        while True:
+            try:
+                info = existing.stat()
+                break
+            except FileNotFoundError:
+                if existing == existing.parent or existing.is_symlink() or existing.is_junction():
+                    raise
+                existing = existing.parent
+        if existing.resolve(strict=True) != existing or (stat.S_ISREG(info.st_mode) and info.st_nlink > 1):
+            raise PermissionDenied(f"无法可靠限定链接或别名的范围：{target}")
+        _check_account_access(existing, access, stat.S_ISDIR(info.st_mode))
+        if existing != target:
+            if not stat.S_ISDIR(info.st_mode):
+                raise NotADirectoryError
+            return "new"
+        return "directory" if stat.S_ISDIR(info.st_mode) else "file"
+    except OSError as exc:
+        raise PermissionDenied(f"当前账号不能访问或无法确定目标：{target}") from exc
+
+
+@dataclass(frozen=True)
+class PathGrant:
+    path: Path
+    access: str
+    reasons: tuple[str, ...]
+    scope: str
+    exceptions: tuple[Path, ...]
+
+
+@dataclass(frozen=True)
+class PermissionRequest:
+    """Only the additional rights to be shown for this call, not an authorization."""
+
+    filesystem: tuple[PathGrant, ...]
+    network_reason: str | None
+
+    def apply_to(self, base: PermissionPolicy) -> PermissionPolicy:
+        rules = {rule.path: rule for rule in base.rules}
+        for grant in self.filesystem:
+            rules[grant.path] = PathRule(grant.path, grant.access, base.rule_for(grant.path).max_access)
+        return replace(base, rules=merge_rules(rules.values()),
+                       public_egress=base.public_egress or self.network_reason is not None)
+
+
+def permission_delta(base: PermissionPolicy, filesystem, network_reason: str | None = None) -> PermissionRequest:
+    """Given structurally valid requests, compute all increments or reject this entire call."""
+    if network_reason is not None and not base.allow_public_egress:
+        raise PermissionDenied("此工具不允许联网")
+    demands = {}
+    for item in filesystem:
+        path = resolve_target(item["path"])
+        level, reasons = demands.get(path, ("none", []))
+        reasons.append(item["reason"])
+        demands[path] = max(level, item["access"], key=_LEVELS.index), reasons
+
+    grants: dict[Path, PathGrant] = {}
+    boundaries = {r.path for r in base.rules} | set(base.denied) | {root for root, _ in base.private_roots}
+    for path in sorted(demands, key=lambda p: (len(p.parts), p)):
+        access, reasons = demands[path]
+        rule = base.rule_for(path)
+        if _LEVELS.index(access) > _LEVELS.index(rule.max_access):
+            raise PermissionDenied(f"申请超过权限上限：{path}")
+        scope = _target_scope(path, access)
+        # Inheritance stops at the closest independent preset, even if its level is identical.
+        parent = next((p for p in path.parents if p in grants and p.is_relative_to(rule.path)), None)
+        purposes = tuple(sorted(set(reasons)))
+        if parent is not None and _LEVELS.index(grants[parent].access) >= _LEVELS.index(access):
+            grant = grants[parent]
+            grants[parent] = replace(grant, reasons=tuple(sorted(set(grant.reasons + purposes))))
+            continue
+        if _LEVELS.index(access) <= _LEVELS.index(rule.access):
+            continue
+        exceptions = tuple(sorted(p for p in boundaries if p != path and p.is_relative_to(path)))
+        grants[path] = PathGrant(path, access, purposes, scope, exceptions)
+    return PermissionRequest(tuple(grants.values()), None if base.public_egress else network_reason)
