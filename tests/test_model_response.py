@@ -8,13 +8,13 @@ from langchain_core.language_models.fake_chat_models import FakeMessagesListChat
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
 import human_chat.agent.plan_execute.executor as executor
+from human_chat.agent.ask_user import ask_user
 from human_chat.agent.model_response import StepSubmissionError
 from human_chat.agent.state import ChatState
 from human_chat.agent.tool_calls import ExecutorReview
 from human_chat.config import Settings
 from human_chat.context.execution_tools import prepare_execution_tools
 from human_chat.execution import PlanStep, StepResultSubmission
-from human_chat.tool_review import ask_user
 from tests.test_execution_calls import _call, _registry
 
 
@@ -55,7 +55,8 @@ def _agent(model, directory, executed, reviews, *, step=True, decision="approve"
     agent = create_agent(model, tools=[ask_user], middleware=middleware,
                          response_format=StepResultSubmission if step else None)
     context = {"initial_tools": initial, "work_dir": directory,
-               "request_approval": lambda item: reviews.append(item) or decision}
+               "request_approval": lambda item: reviews.append(item) or decision,
+               "check_start": lambda *, approved: None}
     return agent, context
 
 

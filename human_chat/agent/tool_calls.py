@@ -1,5 +1,6 @@
 """Bind each call to the visible entry, prepare its review and isolate its execution copy."""
 
+from copy import deepcopy
 from pathlib import Path
 from typing import Annotated, NotRequired, TypedDict
 
@@ -25,6 +26,7 @@ from human_chat.tool_schema import FILE_ACCESS, FILE_TOOLS, NETWORK_ACCESS
 
 class ToolCallState(TypedDict):
     name: str
+    arguments: dict
     source: str
     original_name: str | None
     execution_mode: str
@@ -58,7 +60,8 @@ def _bind_calls(response, entries, schemas):
                 continue
             entry = entries[name]
             params = parameters[name]
-            record = ToolCallState(name=name, source=entry.source, original_name=entry.original_name,
+            record = ToolCallState(name=name, arguments=deepcopy(call["args"]),
+                                   source=entry.source, original_name=entry.original_name,
                                    execution_mode=entry.execution_mode, requires_confirmation=entry.policy.requires_confirmation,
                                    required=params.get("required", []))
             if entry.source == "builtin" and (entry.tool.metadata or {}).get("supports_permission_request"):
@@ -183,7 +186,8 @@ class ExecutorReview(AgentMiddleware):
         return ExtendedModelResponse(response, Command(update={"tool_call_states": records}))
 
     def _entry(self, call, record):
-        if not record or call["name"] != record["name"] or call["name"] not in self.registry:
+        if (not record or call["name"] != record["name"] or call["args"] != record["arguments"]
+                or call["name"] not in self.registry):
             return None
         entry = self.registry.get_registration(call["name"])
         if (entry.source, entry.original_name, entry.execution_mode) != (
@@ -226,7 +230,17 @@ class ExecutorReview(AgentMiddleware):
             decision = context["request_approval"](review)
             if decision != "approve":
                 return _failure(call, "审批超时，未执行。" if decision == "timeout" else "用户拒绝，未执行。")
-            entry = self._entry(call, record)
-            if entry is None:
-                return _failure(call, TOOL_UNAVAILABLE)
-        return handler(_execution_copy(request, entry, record))
+        try:
+            if review is not None and record["execution_mode"] == "sandbox":
+                record["additional"].recheck_targets(file_tool=record["name"] in FILE_TOOLS)
+            if review is not None:
+                entry = self._entry(call, record)
+                if entry is None:
+                    return _failure(call, TOOL_UNAVAILABLE)
+            execution = _execution_copy(request, entry, record)
+        except PermissionDenied as exc:
+            return _failure(call, f"{exc}，本次调用未执行。")
+        finally:
+            # A directory failure or stop during preparation takes precedence over a local error.
+            context["check_start"](approved=review is not None)
+        return handler(execution)

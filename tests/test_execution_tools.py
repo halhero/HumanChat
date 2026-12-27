@@ -20,7 +20,7 @@ from human_chat.context.request import assemble_plan_request, assemble_react_req
 from human_chat.execution import StepResultSubmission
 from human_chat.local_tool_discovery import bind_builtin_tools
 from human_chat.tool_registry import RegisteredTool, ToolRegistry
-from human_chat.tool_review import ask_user
+from human_chat.agent.ask_user import ask_user
 
 
 @tool

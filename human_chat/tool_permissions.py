@@ -169,6 +169,17 @@ class PermissionRequest:
     filesystem: tuple[PathGrant, ...]
     network_reason: str | None
 
+    def recheck_targets(self, *, file_tool: bool) -> None:
+        """An approved file must not turn into a directory grant while waiting."""
+        for grant in self.filesystem:
+            scope = _target_scope(grant.path, grant.access)
+            if file_tool:
+                changed = scope == "directory"
+            else:
+                changed = grant.scope != "new" and scope != grant.scope
+            if changed:
+                raise PermissionDenied(f"审批后目标类型改变：{grant.path}")
+
     def apply_to(self, base: PermissionPolicy) -> PermissionPolicy:
         rules = {rule.path: rule for rule in base.rules}
         for grant in self.filesystem:
