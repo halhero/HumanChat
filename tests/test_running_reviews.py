@@ -154,7 +154,8 @@ def test_stop_closes_waiters_before_running_work_releases_session(cause):
             remaining = [event async for event in events]
             if cause.startswith("workspace"):
                 assert remaining[-1].type == "turn.failed"
-                assert remaining[-1].data["code"] == "workspace_unavailable"
+                assert set(remaining[-1].data) == {"turn_id", "message"}
+                assert "工作目录" in remaining[-1].data["message"]
             else:
                 assert remaining[-1].type == "turn.cancelled"
             assert await service.get_session_turn("one") is None

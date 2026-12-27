@@ -65,7 +65,7 @@ function Workspace({ snapshot, onSaved }: {snapshot: SettingsSnapshot | null; on
 
   const {
     messages, review, skippedReview, currentTurnId, progress, busy, locked, loadingHistory,
-    sessionReady, workspaceUnavailable, submit, cancel, submitReview,
+    sessionReady, submit, cancel, submitReview,
   } = useConversation({
     activeSessionId,
     inputBlocked: loadingSessions || voice.recording || voice.transcribing,
@@ -106,7 +106,7 @@ function Workspace({ snapshot, onSaved }: {snapshot: SettingsSnapshot | null; on
   };
 
   const listeningAllowed = mode === "assistant" && !settingsOpen && realtimeVoiceReady &&
-    sessionReady && !workspaceUnavailable && !loadingSessions && !loadingHistory &&
+    sessionReady && !loadingSessions && !loadingHistory &&
     !busy && !voice.recording && !voice.transcribing && !voice.speakingId && !voice.speechLoadingId;
   useAssistantListening(listeningAllowed && !review, setPartial, text => {
     setPartial(""); void submit(text);
@@ -152,7 +152,6 @@ function Workspace({ snapshot, onSaved }: {snapshot: SettingsSnapshot | null; on
         playing={!!lastReply && (voice.speakingId === lastReply.id || voice.speechLoadingId === lastReply.id)}
         onReplay={voice.capabilities?.tts_enabled && lastReply ? () => replay(lastReply.id,lastReply.content) : undefined}
         loading={loadingSessions || loadingHistory} busy={busy}
-        workspaceUnavailable={workspaceUnavailable}
         draft={draft} partial={partial} onDraft={text => {setPartial(""); setDraft(text);}}
         onSend={() => { if (!partial) void submit(draft); }}
         onCancel={() => void cancel()} onCreate={() => void handleCreateSession()}
@@ -161,7 +160,6 @@ function Workspace({ snapshot, onSaved }: {snapshot: SettingsSnapshot | null; on
         hasSession={activeSession !== null}
         messages={messages}
         loadingHistory={loadingSessions || loadingHistory}
-        workspaceUnavailable={workspaceUnavailable}
         busy={busy}
         progress={progress}
         draft={draft}

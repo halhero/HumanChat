@@ -20,7 +20,6 @@ interface ChatViewProps {
   messages: ChatMessage[];
   loadingHistory: boolean;
   busy: boolean;
-  workspaceUnavailable: boolean;
   progress: string | null;
   draft: string;
   onDraftChange: (value: string) => void;
@@ -47,7 +46,6 @@ export function ChatView({
   messages,
   loadingHistory,
   busy,
-  workspaceUnavailable,
   progress,
   draft,
   onDraftChange,
@@ -269,7 +267,7 @@ export function ChatView({
             <button
               className="composer__action"
               type="submit"
-              disabled={workspaceUnavailable || !hasSession || loadingHistory || !draft.trim() || recording || transcribing}
+              disabled={!hasSession || loadingHistory || !draft.trim() || recording || transcribing}
               aria-label="发送消息"
               title="发送消息"
             >

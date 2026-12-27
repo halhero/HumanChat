@@ -25,7 +25,6 @@ export function useConversation({
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [loadingHistory, setLoadingHistory] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [workspaceUnavailable, setWorkspaceUnavailable] = useState(false);
   const [progress, setProgress] = useState<string | null>(null);
   const [currentTurnId, setCurrentTurnId] = useState<string | null>(null);
   const runningReviews = useRunningReviews(activeSessionId);
@@ -37,7 +36,6 @@ export function useConversation({
 
   useEffect(() => {
     setReadySession(null);
-    setWorkspaceUnavailable(false);
     if (!activeSessionId) {
       setMessages([]);
       setReview(null);
@@ -138,7 +136,7 @@ export function useConversation({
     runningReviews.start(id);
   };
 
-  const handleConversationEvent = (event: ConversationEvent, unsent?: string) => {
+  const handleConversationEvent = (event: ConversationEvent) => {
     switch (event.type) {
       case "turn.started":
         setSkippedReview(null);
@@ -180,10 +178,6 @@ export function useConversation({
       case "turn.completed":
         runningReviews.close();
         if (event.type === "turn.failed") {
-          if (event.data.code === "workspace_unavailable") {
-            setWorkspaceUnavailable(true);
-            if (unsent !== undefined) setDraft(unsent);
-          }
           setError(event.data.message || "本轮对话未能完成。");
         }
         setReview(null);
@@ -233,7 +227,7 @@ export function useConversation({
   const submit = async (text: string) => {
     const message = text.trim();
     const sessionId = activeSessionId;
-    if (!message || !sessionId || locked || workspaceUnavailable || loadingHistory || streamControllerRef.current) {
+    if (!message || !sessionId || locked || loadingHistory || streamControllerRef.current) {
       return;
     }
 
@@ -252,7 +246,7 @@ export function useConversation({
           opened = true;
           openTurn(turnId);
         },
-        event => handleConversationEvent(event, text),
+        handleConversationEvent,
         signal,
       ),
       sessionId,
@@ -313,7 +307,7 @@ export function useConversation({
 
   return {
     messages, review, skippedReview, currentTurnId, progress, busy, locked, loadingHistory,
-    workspaceUnavailable, runningReviews,
+    runningReviews,
     sessionReady: !!activeSessionId && readySession === activeSessionId,
     submit, cancel, submitReview,
   };

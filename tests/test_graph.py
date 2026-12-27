@@ -1102,7 +1102,7 @@ def test_missing_workspace_prevents_new_input_and_discards_paused_work(monkeypat
                 patch.setattr(app._memory_worker, "discard_input", lambda *_: pytest.fail("discarded prior input"))
                 failed = await send(a, "unsent")
                 assert failed[-1].type == "turn.failed" and str(directory) in failed[-1].data["message"]
-                assert failed[-1].data["code"] == "workspace_unavailable"
+                assert set(failed[-1].data) == {"turn_id", "message"}
             assert not directory.exists() and not app._memory_worker.jobs.pending_sources()
             assert (await send(b, "independent"))[-1].type == "turn.completed"
             moved.rename(directory)
@@ -1114,7 +1114,7 @@ def test_missing_workspace_prevents_new_input_and_discards_paused_work(monkeypat
             events = [event async for event in service.iter_events(stream)]
             assert [e.type for e in events] == ["turn.resumed", "turn.failed"]
             assert str(directory) in events[-1].data["message"]
-            assert events[-1].data["code"] == "workspace_unavailable"
+            assert set(events[-1].data) == {"turn_id", "message"}
             assert not calls and not app._memory_worker.jobs.pending_sources()
             assert (await service.get_turn(turn_id)).status == "failed"
             assert await service.get_session_turn(a.id) is None

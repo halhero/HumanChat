@@ -418,7 +418,7 @@ class ConversationService:
             else:
                 data = {"turn_id": turn.id, "message": "本轮对话未能完成，请稍后重试。"}
                 if workspace_error is not None:
-                    data.update(code="workspace_unavailable", message=str(workspace_error))
+                    data["message"] = str(workspace_error)
                 event = ConversationEvent("turn.failed", data)
             queue.put_nowait(event)
 

@@ -21,7 +21,6 @@ interface Props {
   hasSession: boolean;
   loading: boolean;
   busy: boolean;
-  workspaceUnavailable: boolean;
   draft: string;
   partial: string;
   onDraft: (s: string) => void;
@@ -50,7 +49,7 @@ export function AssistantView(p: Props) {
           value={p.partial || p.draft} disabled={p.loading || p.busy} onChange={e => p.onDraft(e.target.value)}
           onKeyDown={e => { if (!e.nativeEvent.isComposing) submitOnEnter(e, p.onSend); }} />
         {p.busy ? <button type="button" className="composer__action" onClick={p.onCancel} title="停止生成" aria-label="停止生成"><Square size={16}/></button>
-          : <button className="composer__action" disabled={p.workspaceUnavailable || p.loading || !!p.partial || !p.draft.trim()} title="发送消息" aria-label="发送消息">
+          : <button className="composer__action" disabled={p.loading || !!p.partial || !p.draft.trim()} title="发送消息" aria-label="发送消息">
             {p.loading ? <LoaderCircle className="spin" size={18}/> : <SendHorizontal size={18}/>}
           </button>}
       </form>}

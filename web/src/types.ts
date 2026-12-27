@@ -85,7 +85,7 @@ export type ConversationEvent =
   | { type: "review.required"; data: ReviewRequest & { turn_id: string } }
   | { type: "review.updated"; data: ReviewSnapshot }
   | { type: "turn.cancelled" | "turn.completed"; data: { turn_id: string } }
-  | { type: "turn.failed"; data: { turn_id: string; message: string; code?: "workspace_unavailable" } }
+  | { type: "turn.failed"; data: { turn_id: string; message: string } }
   | { type: "heartbeat"; data: { time: string } };
 
 export interface CompletedMessageEvent {
