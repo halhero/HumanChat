@@ -604,6 +604,11 @@ input:focus-visible {
   font-size: 13px;
 }
 
+.error-toast > span {
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
 .dialog-backdrop {
   position: fixed;
   z-index: 50;

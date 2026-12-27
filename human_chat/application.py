@@ -18,10 +18,10 @@ from human_chat.logging_config import get_logger
 from human_chat.memory.context import MemoryContextBuilder
 from human_chat.memory.resources import MemoryResource, open_memory_resource
 from human_chat.memory.worker import MemoryWorker, open_memory_worker
-from human_chat.messages import message_text, new_source
+from human_chat.messages import SourceMessage, message_text, new_source
 from human_chat.session_models import SessionRecord, now_local
 from human_chat.session_repository import JsonSessionRepository, SessionRepository
-from human_chat.session_workspace import create_workspace, discard_empty_workspace
+from human_chat.session_workspace import create_workspace, discard_empty_workspace, require_workspace
 from human_chat.tool_registry import ToolRegistry
 from human_chat.tool_resources import open_tool_registry
 from human_chat.tool_search import ToolSearch
@@ -254,14 +254,7 @@ class HumanChatApplication:
             user_id=self._settings.memory_user_id,
             session_id=session.id,
         )
-        if self._memory_worker is not None:
-            self._memory_worker.register_input(session.thread_id, source)
-        yield from self._stream_graph(
-            session,
-            {"question": question, "input_source": source.model_dump(mode="json")},
-            control=control,
-            question=question,
-        )
+        yield from self._stream_graph(session, source, control=control)
 
     def resume_turn(
         self,
@@ -281,18 +274,29 @@ class HumanChatApplication:
     def _stream_graph(
         self,
         session: SessionRecord,
-        graph_input,
+        request: SourceMessage | Command,
         *,
         control: RunControl,
-        question: str | None = None,
         legacy_review_names: list[str] | None = None,
     ) -> Iterator[tuple[str, Any]]:
+        # Before registration and failure cleanup: a rejected input has no checkpoint.
+        context: dict[str, Any] = {"work_dir": require_workspace(session.id)}
+        if legacy_review_names:
+            context["legacy_review_names"] = legacy_review_names
+        question = None
+        if isinstance(request, SourceMessage):
+            question = request.content
+            graph_input = {"question": question, "input_source": request.model_dump(mode="json")}
+            if self._memory_worker is not None:
+                self._memory_worker.register_input(session.thread_id, request)
+        else:
+            graph_input = request
         latest_state: dict = {}
         try:
             for mode, data in self._graph.stream(
                 graph_input,
                 config=_graph_config(session.thread_id),
-                context={"legacy_review_names": legacy_review_names} if legacy_review_names else None,
+                context=context,
                 stream_mode=["updates", "values", "custom"],
                 durability="sync",
                 control=control,

@@ -34,7 +34,7 @@ class DiscoveryState(AgentState):
 
 def make_search_tool(search: ToolSearch):
     @tool
-    def search_tools(query: str, runtime: ToolRuntime) -> Command:
+    def search_tools(query: str, runtime: ToolRuntime[dict | None]) -> Command:
         """Find business tools for a specific action and its necessary constraints."""
         result, = search.search([query])
         message = ToolMessage(content=json.dumps(asdict(result), ensure_ascii=False),

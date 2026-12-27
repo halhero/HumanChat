@@ -38,6 +38,7 @@ from human_chat.conversation.protocol import (
 )
 from human_chat.logging_config import get_logger
 from human_chat.session_models import SessionRecord, now_local
+from human_chat.session_workspace import WorkspaceError
 from human_chat.tool_review import LEGACY_SOURCE_REASON, TOOL_UNAVAILABLE
 
 
@@ -334,6 +335,10 @@ class ConversationService:
                 is_resume,
                 control,
             )
+        except WorkspaceError as exc:
+            if is_resume:
+                await asyncio.to_thread(self._application.discard_pending_turn, turn.session_id)
+            await self._finish_turn(turn, queue, TurnStatus.FAILED, workspace_error=exc)
         except GraphDrained:
             await self._finish_turn(turn, queue, TurnStatus.CANCELLED)
         except Exception:
@@ -403,6 +408,8 @@ class ConversationService:
         turn: ConversationTurn,
         queue: asyncio.Queue,
         status: TurnStatus,
+        *,
+        workspace_error: WorkspaceError | None = None,
     ) -> None:
         if status == TurnStatus.CANCELLED:
             await asyncio.to_thread(
@@ -414,13 +421,10 @@ class ConversationService:
             if status == TurnStatus.CANCELLED:
                 event = ConversationEvent("turn.cancelled", {"turn_id": turn.id})
             else:
-                event = ConversationEvent(
-                    "turn.failed",
-                    {
-                        "turn_id": turn.id,
-                        "message": "本轮对话未能完成，请稍后重试。",
-                    },
-                )
+                data = {"turn_id": turn.id, "message": "本轮对话未能完成，请稍后重试。"}
+                if workspace_error is not None:
+                    data.update(code="workspace_unavailable", message=str(workspace_error))
+                event = ConversationEvent("turn.failed", data)
             queue.put_nowait(event)
 
     def _remember_turn(self, turn: ConversationTurn) -> None:

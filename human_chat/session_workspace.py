@@ -19,6 +19,21 @@ def workspace_path(session_id: str) -> Path:
     return Path(local) / "HumanChat" / "workspaces" / session_id
 
 
+def require_workspace(session_id: str) -> Path:
+    """Open the directory without enumerating its files or creating a replacement."""
+    path = workspace_path(session_id)
+    try:
+        with os.scandir(path):
+            return path
+    except OSError as exc:
+        raise WorkspaceError(
+            "当前会话的工作目录不存在或无法访问，暂时无法发送消息。\n"
+            f"本会话的预设工作目录：{path}\n"
+            "请将原文件夹放回以上位置，或恢复访问权限，再重新进入本会话。"
+            "也可以切换或新建会话。"
+        ) from exc
+
+
 def create_workspace(session_id: str) -> Path:
     path = workspace_path(session_id)
     try:

@@ -2,10 +2,11 @@ import asyncio
 import json
 import time
 from contextlib import nullcontext
-from threading import Event
+from threading import Barrier, Event
 from types import SimpleNamespace
 
 import pytest
+from langchain.tools import ToolRuntime
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import tool
 from langgraph.runtime import RunControl
@@ -35,6 +36,7 @@ from human_chat.memory.retrieval import MemoryRetriever, RecallResult, RecalledM
 from human_chat.memory.service import LongTermMemoryService
 from human_chat.agent.plan_execute.models import ExecutionPlan, InitialPlanningResult, ReplanDecision
 from human_chat.agent.request_understanding import MemoryTriageDecision, TriageDecision
+from human_chat.session_workspace import workspace_path
 from human_chat.tool_registry import RegisteredTool, ToolPolicy, ToolRegistry
 from human_chat.tool_search import ToolSearch
 from tests.application_settings import isolated_settings
@@ -989,6 +991,141 @@ def test_memory_background_does_not_hold_turn_and_survives_restart(monkeypatch, 
             assert application._memory_worker.jobs.get_next_due_job() is None
             assert await recovered.get_session_turn(session.id) is None
             await recovered.shutdown()
+
+    asyncio.run(run())
+
+
+def test_two_executors_keep_their_workspace_across_concurrent_resumes(monkeypatch, tmp_path):
+    seen = {}
+    simultaneous = Barrier(2, timeout=5)
+
+    @tool
+    def inspect_workspace(stage: str, runtime: ToolRuntime[dict]) -> str:
+        """Observe this call's session directory."""
+        if stage == "resume":
+            simultaneous.wait()
+        seen[runtime.tool_call_id] = runtime.context["work_dir"]
+        return "recorded"
+
+    protected = inspect_workspace.model_copy(update={"name": "protected"})
+    registry = ToolRegistry([
+        RegisteredTool(inspect_workspace, "test", ToolPolicy(requires_confirmation=False)),
+        RegisteredTool(protected, "test"),
+    ])
+    stub_embeddings(monkeypatch)
+    monkeypatch.setattr(application_module, "open_tool_registry", lambda _: nullcontext(registry))
+
+    def probe(mode, stage):
+        name = "protected" if stage == "resume" else "inspect_workspace"
+        return AIMessage(content="", tool_calls=[{"name": name, "id": f"{mode}-{stage}", "args": {"stage": stage}}])
+
+    class Model(FakeChatModel):
+        def invoke(self, messages, config=None, **kwargs):
+            if isinstance(messages[-1], ToolMessage) and messages[-1].tool_call_id == "plan_execute-resume":
+                return AIMessage(content="", tool_calls=[{"name": "StepResultSubmission", "id": "done",
+                    "args": {"status": "completed", "result": "recorded"}}])
+            return super().invoke(messages, config, **kwargs)
+
+    modes = ("react", "plan_execute")
+    model = Model([discover(), *(probe(mode, stage) for mode in modes for stage in ("start", "resume")),
+                   AIMessage(content="done"), AIMessage(content="done")],
+                  [{"outcome": "resolved", "execution_mode": mode, "resolved_request": mode} for mode in modes]
+                  + [{"queries": ["workspace"]}, {"steps": [{"instruction": "inspect", "success_criteria": "recorded",
+                       "review_after": False, "suggested_tool_names": ["inspect_workspace", "protected"]}]}])
+    monkeypatch.setattr(graph_module, "create_chat_model", lambda _: model)
+    character = Character(id="test", name="test", system_prompt="test", reply_language="zh")
+
+    async def run():
+        with open_human_chat_application(isolated_settings(tmp_path), character=character) as app:
+            service = ConversationService(app)
+            sessions = {mode: app.create_session() for mode in modes}
+            turn_ids = []
+            for mode, session in sessions.items():
+                stream = await service.start_turn(session.id, mode)
+                events = [event async for event in service.iter_events(stream)]
+                assert events[-1].type == "review.required"
+                assert seen[f"{mode}-start"] == workspace_path(session.id)
+                turn_ids.append(stream.turn_id)
+
+            async def approve(turn_id):
+                stream = await service.resume_turn(turn_id, decision=ReviewDecisionRequest(decision="approve"))
+                events = [event async for event in service.iter_events(stream)]
+                assert events[-1].type == "turn.completed"
+
+            await asyncio.gather(*(approve(turn_id) for turn_id in turn_ids))
+            for mode, session in sessions.items():
+                assert seen[f"{mode}-resume"] == workspace_path(session.id)
+                assert "work_dir" not in app._read_session_snapshot(session).values
+
+    asyncio.run(run())
+
+
+def test_missing_workspace_prevents_new_input_and_discards_paused_work(monkeypatch, tmp_path):
+    calls = []
+
+    @tool
+    def record() -> str:
+        """Record a protected operation."""
+        calls.append("executed")
+        return "ok"
+
+    model = FakeChatModel([AIMessage(content="history"), AIMessage(content="other"),
+                           discover(), AIMessage(content="", tool_calls=[{"name": "record", "id": "a", "args": {}}]),
+                           AIMessage(content="repaired")])
+    stub_embeddings(monkeypatch)
+    monkeypatch.setattr(graph_module, "create_chat_model", lambda _: model)
+    monkeypatch.setattr(MemoryFormation, "prepare", lambda *_: FormationPlan(operations=[]))
+    registry = ToolRegistry([RegisteredTool(record, "test")])
+    monkeypatch.setattr(application_module, "open_tool_registry", lambda _: nullcontext(registry))
+    settings = isolated_settings(tmp_path)
+    settings.memory_extraction_enabled = True
+    character = Character(id="test", name="test", system_prompt="test", reply_language="zh")
+
+    async def run():
+        with open_human_chat_application(settings, character=character) as app:
+            service = ConversationService(app)
+            a, b = app.create_session(), app.create_session()
+            directory = workspace_path(a.id)
+            moved = directory.with_name("moved")
+
+            async def send(session, text):
+                stream = await service.start_turn(session.id, text)
+                return [event async for event in service.iter_events(stream)]
+
+            assert (await send(a, "first"))[-1].type == "turn.completed"
+            directory.rename(moved)
+            history = app.get_session_with_messages(a.id)[1]
+            assert [m.content for m in history] == ["first", "history"]
+            with monkeypatch.context() as patch:
+                patch.setattr(app._graph, "stream", lambda *a, **kw: pytest.fail("started graph"))
+                patch.setattr(app._memory_worker, "register_input", lambda *_: pytest.fail("registered input"))
+                patch.setattr(app._memory_worker, "discard_input", lambda *_: pytest.fail("discarded prior input"))
+                failed = await send(a, "unsent")
+                assert failed[-1].type == "turn.failed" and str(directory) in failed[-1].data["message"]
+                assert failed[-1].data["code"] == "workspace_unavailable"
+            assert not directory.exists() and not app._memory_worker.jobs.pending_sources()
+            assert (await send(b, "independent"))[-1].type == "turn.completed"
+            moved.rename(directory)
+            pending = (await send(a, "record"))[-1]
+            assert pending.type == "review.required" and app._memory_worker.jobs.pending_sources()
+            directory.rename(moved)
+            turn_id = pending.data["turn_id"]
+            stream = await service.resume_turn(turn_id, decision=ReviewDecisionRequest(decision="approve"))
+            events = [event async for event in service.iter_events(stream)]
+            assert [e.type for e in events] == ["turn.resumed", "turn.failed"]
+            assert str(directory) in events[-1].data["message"]
+            assert events[-1].data["code"] == "workspace_unavailable"
+            assert not calls and not app._memory_worker.jobs.pending_sources()
+            assert (await service.get_turn(turn_id)).status == "failed"
+            assert await service.get_session_turn(a.id) is None
+            assert app.get_session_with_messages(a.id)[1] == history
+            moved.rename(directory)
+
+        with open_human_chat_application(settings, character=character) as app:
+            service = ConversationService(app)
+            assert await service.get_session_turn(a.id) is None
+            assert (await send(a, "manual retry"))[-1].type == "turn.completed"
+            assert not calls
 
     asyncio.run(run())
 

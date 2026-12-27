@@ -39,25 +39,33 @@ function Workspace({ snapshot, onSaved }: {snapshot: SettingsSnapshot | null; on
   const speechScripts = useRef(new Map<string,string>());
   const playbackText = (id: string, content: string) => speechScripts.current.get(id) ??
     (snapshot?.active?.text_lang && snapshot.active.text_lang === snapshot.active.reply_language ? content : "");
-  const [draft, setDraft] = useState("");
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const voice = useVoice({
-    initialAutoSpeak: snapshot?.active?.auto_speak === true,
-    onTranscription: (text) =>
-      setDraft((current) =>
-        current.trim() ? `${current.trim()} ${text}` : text,
-      ),
-    onError: setError,
-  });
-
   const {
     sessions, activeSession, activeSessionId, loadingSessions,
     refreshSessions, createAndSelect, selectSession,
   } = useSessions(setError);
+  // A failed send in one session must not populate another session's composer.
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const draft = activeSessionId ? drafts[activeSessionId] ?? "" : "";
+  const setDraft = (text: string) => {
+    if (!activeSessionId) return;
+    setDrafts(current => {
+      const next = { ...current };
+      if (text) next[activeSessionId] = text;
+      else delete next[activeSessionId];
+      return next;
+    });
+  };
+  const voice = useVoice({
+    initialAutoSpeak: snapshot?.active?.auto_speak === true,
+    onTranscription: text => setDraft(draft.trim() ? `${draft.trim()} ${text}` : text),
+    onError: setError,
+  });
+
   const {
     messages, review, skippedReview, currentTurnId, progress, busy, locked, loadingHistory,
-    sessionReady, submit, cancel, submitReview,
+    sessionReady, workspaceUnavailable, submit, cancel, submitReview,
   } = useConversation({
     activeSessionId,
     inputBlocked: loadingSessions || voice.recording || voice.transcribing,
@@ -98,7 +106,7 @@ function Workspace({ snapshot, onSaved }: {snapshot: SettingsSnapshot | null; on
   };
 
   const listeningAllowed = mode === "assistant" && !settingsOpen && realtimeVoiceReady &&
-    sessionReady && !loadingSessions && !loadingHistory &&
+    sessionReady && !workspaceUnavailable && !loadingSessions && !loadingHistory &&
     !busy && !voice.recording && !voice.transcribing && !voice.speakingId && !voice.speechLoadingId;
   useAssistantListening(listeningAllowed && !review, setPartial, text => {
     setPartial(""); void submit(text);
@@ -144,6 +152,7 @@ function Workspace({ snapshot, onSaved }: {snapshot: SettingsSnapshot | null; on
         playing={!!lastReply && (voice.speakingId === lastReply.id || voice.speechLoadingId === lastReply.id)}
         onReplay={voice.capabilities?.tts_enabled && lastReply ? () => replay(lastReply.id,lastReply.content) : undefined}
         loading={loadingSessions || loadingHistory} busy={busy}
+        workspaceUnavailable={workspaceUnavailable}
         draft={draft} partial={partial} onDraft={text => {setPartial(""); setDraft(text);}}
         onSend={() => { if (!partial) void submit(draft); }}
         onCancel={() => void cancel()} onCreate={() => void handleCreateSession()}
@@ -152,6 +161,7 @@ function Workspace({ snapshot, onSaved }: {snapshot: SettingsSnapshot | null; on
         hasSession={activeSession !== null}
         messages={messages}
         loadingHistory={loadingSessions || loadingHistory}
+        workspaceUnavailable={workspaceUnavailable}
         busy={busy}
         progress={progress}
         draft={draft}
