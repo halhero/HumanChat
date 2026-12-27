@@ -11,6 +11,7 @@ from langgraph.errors import GraphDrained
 from langgraph.runtime import RunControl
 
 from human_chat.application import HumanChatApplication
+from human_chat.conversation.interactions import TurnInteractions
 from human_chat.conversation.models import (
     STREAM_END,
     ConversationEvent,
@@ -20,6 +21,7 @@ from human_chat.conversation.models import (
     ItemizedReviewRequest,
     ReviewDecisionRequest,
     ReviewDecisionError,
+    ReviewNotPending,
     SessionBusyError,
     SessionNotFoundError,
     TurnNotFoundError,
@@ -87,6 +89,14 @@ class ConversationService:
                 graph_input=normalized_question,
                 is_resume=False,
             )
+
+    def submit_review(self, turn_id: str, item_id: str, payload: dict) -> None:
+        """Accept one decision on the running turn without resuming the graph."""
+        turn = self._require_turn(turn_id)
+        if (turn.status != TurnStatus.RUNNING or turn.interactions is None
+                or self._active_sessions.get(turn.session_id) != turn.id):
+            raise ReviewNotPending()
+        turn.interactions.submit(item_id, payload)
 
     async def resume_turn(
         self,
@@ -203,6 +213,7 @@ class ConversationService:
                 return turn.status
             if turn.status == TurnStatus.RUNNING:
                 turn.status = TurnStatus.CANCELLING
+                turn.close_interactions()
                 if turn.control is not None:
                     turn.control.request_drain("user_cancelled")
                 return turn.status
@@ -287,6 +298,7 @@ class ConversationService:
             tasks = []
             for turn in self._turns.values():
                 if turn.status in {TurnStatus.RUNNING, TurnStatus.CANCELLING}:
+                    turn.close_interactions()
                     if turn.control is not None:
                         turn.control.request_drain("application_shutdown")
                     if turn.task is not None:
@@ -302,6 +314,7 @@ class ConversationService:
         is_resume: bool,
     ) -> ConversationStream:
         queue: asyncio.Queue = asyncio.Queue()
+        turn.interactions = TurnInteractions(turn, queue)
         control = RunControl()
         turn.control = control
         turn.task = asyncio.create_task(
@@ -374,6 +387,7 @@ class ConversationService:
                         ConversationEvent("turn.completed", {"turn_id": turn.id})
                     )
         finally:
+            turn.close_interactions()
             turn.control = None
             queue.put_nowait(STREAM_END)
 

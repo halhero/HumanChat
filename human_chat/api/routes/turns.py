@@ -10,7 +10,7 @@ from human_chat.api.models import (
     TurnStatusResponse,
 )
 from human_chat.api.sse import conversation_stream_response
-from human_chat.conversation.models import ItemizedReviewRequest, ReviewDecisionRequest
+from human_chat.conversation.models import ItemizedReviewRequest, ReviewDecisionRequest, ReviewNotPending
 from human_chat.conversation import (
     ReviewDecisionError,
     SessionBusyError,
@@ -60,6 +60,24 @@ async def get_turn(
         return await conversations.get_turn(turn_id)
     except TurnNotFoundError as exc:
         raise ApiError(404, "turn_not_found", str(exc)) from exc
+
+
+@router.post("/turns/{turn_id}/reviews/{item_id}/decision")
+async def decide_review_item(
+    turn_id: str,
+    item_id: str,
+    payload: dict,
+    conversations: ConversationServiceDependency,
+) -> dict[str, bool]:
+    try:
+        conversations.submit_review(turn_id, item_id, payload)
+    except TurnNotFoundError as exc:
+        raise ApiError(404, "turn_not_found", str(exc)) from exc
+    except ReviewNotPending as exc:
+        raise ApiError(404, "review_not_pending", str(exc)) from exc
+    except ReviewDecisionError as exc:
+        raise ApiError(400, "invalid_review_decision", str(exc)) from exc
+    return {"decision_accepted": True}
 
 
 @router.post("/turns/{turn_id}/decision")

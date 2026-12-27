@@ -5,10 +5,13 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from langgraph.runtime import RunControl
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+if TYPE_CHECKING:
+    from human_chat.conversation.interactions import TurnInteractions
 
 STREAM_END = object()
 
@@ -44,6 +47,11 @@ class TurnStateError(ConversationError):
 
 class ReviewDecisionError(ConversationError):
     pass
+
+
+class ReviewNotPending(ConversationError):
+    def __init__(self) -> None:
+        super().__init__("该审批项已不在待审批列表中")
 
 
 @dataclass(frozen=True)
@@ -115,8 +123,14 @@ class ConversationTurn:
     session_id: str
     status: TurnStatus = TurnStatus.RUNNING
     pending_review: PendingReview | None = None
+    interactions: TurnInteractions | None = None
     control: RunControl | None = None
     task: asyncio.Task | None = None
+
+    def close_interactions(self) -> None:
+        if self.interactions is not None:
+            self.interactions.close()
+            self.interactions = None
 
 
 @dataclass(frozen=True)
