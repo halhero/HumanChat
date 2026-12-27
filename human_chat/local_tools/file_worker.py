@@ -1,5 +1,6 @@
 """One JSON request on stdin, one JSON response on stdout. Runs inside MXC."""
 
+import codecs
 import json
 import os
 import sys
@@ -69,7 +70,100 @@ def write(path: str, content: str, write_operation: str = "") -> str:
     return f"已{'新建' if mode == 'x' else '覆盖'}文件：{path}"
 
 
-OPERATIONS = {"read": read, "write": write}
+def _normal_form(text: str) -> tuple[str, str]:
+    lines = [line.rstrip(" \t") for line in text.replace("\r\n", "\n").split("\n")]
+    indent = os.path.commonprefix([line[:len(line) - len(line.lstrip(" \t"))] for line in lines if line])
+    return "\n".join(line[len(indent):] for line in lines), indent
+
+
+def _line_windows(text, old):
+    # Keep positions in the original string; never map offsets from normalized text.
+    lines = text.split("\n")
+    length = old.count("\n") + int(not old.endswith("\n"))
+    start = 0
+    for i in range(len(lines) - length + 1):
+        end = i + length
+        if old.endswith("\n") and end == len(lines):
+            break
+        raw = "\n".join(lines[i:end])
+        if old.endswith("\n"):
+            raw += "\n"
+        elif end < len(lines):
+            raw = raw.removesuffix("\r")
+        yield start, raw
+        start += len(lines[i]) + 1
+
+
+def _locate(text, old):
+    if not old:
+        raise FileOperationError("EMPTY_TEXT", "需要提供非空原文。")
+    start = text.find(old)
+    if start >= 0:
+        if text.find(old, start + 1) != -1:
+            raise FileOperationError("AMBIGUOUS", "原文有多处精确匹配，请补充上下文。")
+        return start, start + len(old)
+
+    expected, indent = _normal_form(old)
+    if not expected.strip(" \n\t"):
+        raise FileOperationError("TEXT_NOT_FOUND", "未找到原文。纯空白片段只能精确匹配，文件未修改。")
+    match = None
+    for start, raw in _line_windows(text, old):
+        normalized, actual_indent = _normal_form(raw)
+        if normalized == expected:
+            if match is not None:
+                raise FileOperationError("AMBIGUOUS", "原文有多处格式匹配，请补充上下文。")
+            match = start, start + len(raw), actual_indent
+    if match is not None:
+        start, end, actual_indent = match
+        if actual_indent != indent:
+            line = text.count("\n", 0, start) + 1
+            raise FileOperationError("INDENT_UNRESOLVED", f"第 {line} 行起唯一匹配，但整段缩进不同，未写入。请提供实际原文。")
+        return start, end
+
+    from rapidfuzz.distance import Levenshtein
+
+    threshold = len(old) // 10
+    candidates = []
+    for line, (_, raw) in enumerate(_line_windows(text, old), 1):
+        normalized, _ = _normal_form(raw)
+        if Levenshtein.distance(expected, normalized, score_cutoff=threshold) <= threshold:
+            candidates.append(f"第 {line} 行起：{raw}")
+    if candidates:
+        raise FileOperationError("SUGGESTIONS", "仅找到近似原文，未写入。请核实后重新提交：\n" + "\n".join(candidates))
+    raise FileOperationError("TEXT_NOT_FOUND", "未找到原文，文件未修改。请重新读取并补充上下文。")
+
+
+def _replacement(original: bytes, old_text: str, new_text: str) -> bytes:
+    bom = codecs.BOM_UTF8 if original.startswith(codecs.BOM_UTF8) else b""
+    text = original[len(bom):].decode("utf-8")
+    start, end = _locate(text, old_text)
+    if any(text[max(i - 1, 0):i + 1] == "\r\n" for i in (start, end)):
+        raise FileOperationError("SPLIT_NEWLINE", "目标截断了 CRLF 换行，未写入。")
+    first = text.find("\n")
+    newline = "\r\n" if first > 0 and text[first - 1] == "\r" else "\n"
+    inserted = new_text.replace("\r\n", "\n").replace("\n", newline).encode("utf-8")
+    left = len(bom) + len(text[:start].encode("utf-8"))
+    right = left + len(text[start:end].encode("utf-8"))
+    updated = original[:left] + inserted + original[right:]
+    if updated.startswith(codecs.BOM_UTF8) != bool(bom) or original.endswith(b"\n") != updated.endswith(b"\n"):
+        raise FileOperationError("FORMAT_CHANGED", "无法保留 BOM 或文件末尾换行状态，未写入。")
+    return updated
+
+
+def edit(path: str, old_text: str, new_text: str) -> str:
+    """替换指定 UTF-8 文件中唯一匹配的原文。近似匹配仅给出候选，不执行写入。"""
+    try:
+        with open(path, "r+b") as stream:
+            updated = _replacement(stream.read(), old_text, new_text)
+            stream.seek(0)
+            stream.write(updated)
+            stream.truncate()
+    except OSError as exc:
+        raise FileOperationError("EDIT_FAILED", f"编辑失败：{exc}。无法确认文件是否已修改，请先检查文件内容。") from exc
+    return f"已替换一处原文：{path}"
+
+
+OPERATIONS = {"read": read, "write": write, "edit": edit}
 
 
 def main():

@@ -91,7 +91,7 @@ def _bind_sandbox_entry(tool: StructuredTool, execute: Callable) -> RegisteredTo
 def file_tools() -> list[StructuredTool]:
     reader = tool(file_worker.read)
     reader.metadata = {"humanchat_policy": {"requires_confirmation": False}}
-    return [reader, tool(file_worker.write)]
+    return [reader, tool(file_worker.write), tool(file_worker.edit)]
 
 
 def bind_builtin_tools(

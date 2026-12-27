@@ -178,9 +178,9 @@ def test_same_target_reserved_until_final_exit_across_executors(tmp_path, monkey
         active = pool.submit(first.execute, "write", args, None, one)
         try:
             assert entered.wait(3)
-            for _ in range(2):
+            for name in ("write", "edit", "write"):
                 with pytest.raises(SandboxError, match="正在被其他工具修改"):
-                    other.execute("write", args, None, two)
+                    other.execute(name, args, None, two)
             assert not launches
             with pytest.raises(SandboxError, match="启动失败"):
                 other.execute("write", {**args, "path": str(two / "different")}, None, two)
@@ -199,3 +199,45 @@ def test_missing_write_reply_warns_about_possible_changes(monkeypatch):
     monkeypatch.setattr(executor, "run", lambda *a, **kw: CompletedProcess([], 1, b"", b""))
     with pytest.raises(SandboxError, match="无法确认文件是否已修改"):
         executor.execute("write", {"path": "file", "content": "hello", "write_operation": "create"}, None, None)
+
+
+@pytest.mark.parametrize(("before", "old", "new", "after"), [
+    ("\ufeff甲\r\n金额=1\n末行", "金额=1", "金额=2\n单价=2", "\ufeff甲\r\n金额=2\r\n单价=2\n末行"),
+    ("行\n正文\r\n末行\n", "正文", "新\r\n内容", "行\n新\n内容\r\n末行\n"),
+    ("一行", "一行", "分\r\n行", "分\n行"),
+    ("head\r\n  甲  \r\n    乙\t\r\ntail\r\n", "  甲\n    乙", "  新\n    文", "head\r\n  新\r\n    文\r\ntail\r\n"),
+])
+def test_edit_external_original_preserves_bytes(executor, tmp_path, before, old, new, after):
+    work = tmp_path / "sessions/one"
+    work.mkdir(parents=True)
+    target = tmp_path / "外部原件"
+    target.write_bytes(before.encode())
+    reviews = []
+    calls = [_call("edit1", "edit", path=str(target), old_text=old, new_text=new, purpose="fix")]
+    results, _ = _run(_files(executor), work, calls, lambda r: reviews.append(r) or "approve")
+    assert len(reviews) == 1 and ("目标路径", str(target)) in reviews[0].details
+    assert results["edit1"].status == "success", results["edit1"].content
+    assert target.read_bytes() == after.encode() and not list(work.iterdir())
+
+
+@pytest.mark.parametrize(("body", "old", "new", "reason"), [
+    ("abc\nabc", "abc", "line", "多处精确"),
+    ("a   \r\nb\na\t\nb", "a\nb", "change", "多处格式"),
+    ("abc", "missing", "line", "未找到原文"),
+    ("", " ", "abc", "未找到原文"),
+    ("top\n1234567890\nend", "1234567899", "correct", "第 2 行起：1234567890"),
+    ("if ready:\n    prepare()\n    log()\n    save()\n", "log()\nsave()", "log()\nsend()", "整段缩进"),
+    ("abc\n", "abc\n", "abc", "末尾换行"),
+    ("abc", "bc", "x\n", "末尾换行"),
+    ("abc\r\ndef", "\n", "", "截断了 CRLF"),
+    (b"\xff\xfe", "bad", "fixed", "INVALID_UTF8"),
+])
+def test_edit_without_safe_unique_match_never_writes(executor, tmp_path, body, old, new, reason):
+    target = tmp_path / "old"
+    original = body if isinstance(body, bytes) else body.encode()
+    target.write_bytes(original)
+    result, _ = _run(_files(executor), tmp_path, [
+        _call("edit", "edit", path="old", old_text=old, new_text=new, purpose="update"),
+    ], lambda _: "approve")
+    assert result["edit"].status == "error" and reason in result["edit"].content
+    assert target.read_bytes() == original

@@ -119,7 +119,7 @@ class SandboxExecutor:
         self.executable = executable
 
     def execute(self, tool_name: str, arguments: dict, policy: PermissionPolicy, work_dir: Path) -> str:
-        if tool_name == "write":
+        if tool_name in {"write", "edit"}:
             with _claim_target(Path(arguments["path"])):
                 return self._file(tool_name, arguments, policy, work_dir)
         return self._file(tool_name, arguments, policy, work_dir)
