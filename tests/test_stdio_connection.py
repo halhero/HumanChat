@@ -1,0 +1,117 @@
+"""Inspect SDK launch parameters and byte streams without starting a service."""
+
+import json
+import os
+import sys
+
+import anyio
+import mcp.client.stdio as stdio
+import pytest
+
+from human_chat.mcp_config import McpConfigError, McpServerConfig, resolve_mcp_connection
+from human_chat.mcp_provider import McpAsyncBridge, McpToolProvider
+from human_chat.tool_registry import ToolRegistry
+from tests.test_execution_calls import _call, _run
+
+
+def test_stdio_paths_are_relative_to_config_not_humanchat(tmp_path, monkeypatch):
+    config = tmp_path / "config"
+    config.mkdir()
+    command = {"transport": "stdio", "command": "demo", "args": ["servers/demo.py"]}
+    for start in (tmp_path, config):
+        monkeypatch.chdir(start)
+        for raw, expected in [(None, config), (".", config), ("..", tmp_path), (str(tmp_path), tmp_path)]:
+            source = command if raw is None else {**command, "cwd": raw}
+            server = McpServerConfig(connection=source)
+            actual = resolve_mcp_connection("demo", server, config)
+            assert actual == {**command, "cwd": str(expected)}
+            assert server.connection == source
+    with pytest.raises(McpConfigError, match="cwd"):
+        resolve_mcp_connection("demo", McpServerConfig(connection={**command, "cwd": ""}), config)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows MCP SDK environment")
+def test_stdio_discovery_retry_and_approved_calls_use_separate_connections(tmp_path, monkeypatch):
+    config = tmp_path / "config"
+    config.mkdir()
+    monkeypatch.setenv("HC_TEST_PRIVATE", "not inherited")
+    keys = {"APPDATA", "HOMEDRIVE", "HOMEPATH", "LOCALAPPDATA", "PATH", "PATHEXT",
+            "PROCESSOR_ARCHITECTURE", "SYSTEMDRIVE", "SYSTEMROOT", "TEMP", "USERNAME", "USERPROFILE"}
+    baseline = {name: os.environ[name] for name in keys if name in os.environ}
+    starts, closed, calls = [], [], []
+
+    class Pipe:
+        def __init__(self, key):
+            self.key = key
+            self.stdin = self
+            self.output, self.stdout = anyio.create_memory_object_stream(1)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            await self.stdout.aclose()
+
+        async def aclose(self):
+            await self.output.aclose()
+
+        async def wait(self):
+            closed.append(self.key)
+
+        async def send(self, data):
+            request = json.loads(data)
+            if "id" not in request:
+                return
+            if request["method"] == "initialize":
+                result = {"protocolVersion": request["params"]["protocolVersion"], "capabilities": {"tools": {}},
+                          "serverInfo": {"name": self.key, "version": "1"}}
+            elif request["method"] == "tools/list":
+                result = {"tools": [{"name": "run", "description": "example", "inputSchema": {
+                    "type": "object", "properties": {"item": {"type": "string"}}}}]}
+            else:
+                assert request["method"] == "tools/call"
+                item = request["params"]["arguments"]["item"]
+                calls.append((self.key, item))
+                result = {"content": [], "structuredContent": {"item": item}}
+            reply = {"jsonrpc": "2.0", "id": request["id"], "result": result}
+            await self.output.send((json.dumps(reply) + "\n").encode())
+
+    async def connect(command, args, env, errlog, cwd):
+        key = args[0]
+        starts.append((key, cwd, env))
+        if key == "retry" and sum(s[0] == key for s in starts) == 1:
+            raise FileNotFoundError("simulated launch failure")
+        return Pipe(key)
+
+    monkeypatch.setattr(stdio, "_create_platform_compatible_process", connect)
+    base = {"transport": "stdio", "command": "hc-nonexistent-stdio-test"}
+    servers = {
+        "docs": McpServerConfig(connection={**base, "args": ["docs"],
+                                "env": {"USERNAME": "only-docs", "TOKEN": "${TEST_TOKEN}"}}),
+        "retry": McpServerConfig(connection={**base, "args": ["retry"], "cwd": ".."}),
+    }
+    bridge = McpAsyncBridge()
+    try:
+        provider = McpToolProvider(config, bridge, concurrency=2, environment={"TEST_TOKEN": "explicit"})
+        registry = ToolRegistry()
+        bridge.run(provider.publish(registry, servers), timeout=18, operation="stdio simulation")
+        assert sorted(closed) == ["docs", "retry"]
+        reviews = []
+
+        def decide(request):
+            reviews.append(request.tool_call_id)
+            return "reject" if request.tool_call_id == "b" else "approve"
+
+        replies, _ = _run(registry, tmp_path, [_call(i, "docs_run", item=i) for i in "abc"], decide)
+        assert sorted(reviews) == list("abc") and sorted(calls) == [("docs", "a"), ("docs", "c")]
+        assert replies["b"].status == "error"
+        for key in ("a", "c"):
+            assert json.loads(replies[key].content[0]["text"]) == {"item": key}
+        assert sorted(closed) == ["docs"] * 3 + ["retry"]
+        assert sorted(s[0] for s in starts) == ["docs"] * 3 + ["retry"] * 2
+        for key, cwd, env in starts:
+            assert cwd == str(config if key == "docs" else tmp_path)
+            assert env == ({**baseline, "USERNAME": "only-docs", "TOKEN": "explicit"} if key == "docs" else baseline)
+        assert os.environ.get("USERNAME") == baseline.get("USERNAME")
+    finally:
+        bridge.close()

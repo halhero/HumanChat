@@ -234,8 +234,11 @@ def resolve_mcp_connection(
     connection = _expand_environment(server.connection, server_name, os.environ if environment is None else environment)
     transport = str(connection["transport"]).strip().lower()
     connection["transport"] = transport
-    if transport == "stdio" and connection.get("cwd"):
-        cwd = Path(str(connection["cwd"])).expanduser()
+    if transport == "stdio":
+        directory = connection.get("cwd", ".")
+        if not isinstance(directory, str) or not directory.strip():
+            raise McpConfigError(f"MCP Server '{server_name}' 的 stdio cwd 必须是非空目录字符串。")
+        cwd = Path(directory).expanduser()
         if not cwd.is_absolute():
             cwd = config_directory / cwd
         connection["cwd"] = str(cwd.resolve())
