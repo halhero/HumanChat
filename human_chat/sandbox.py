@@ -5,9 +5,11 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 
+from human_chat.local_tools import file_worker
 from human_chat.tool_permissions import PermissionPolicy
 
 
@@ -96,6 +98,23 @@ class SandboxExecutor:
 
     def __init__(self, executable: Path | None = None):
         self.executable = executable
+
+    def execute(self, tool_name: str, arguments: dict, policy: PermissionPolicy, work_dir: Path) -> str:
+        payload = json.dumps({"tool_name": tool_name, "arguments": arguments}, ensure_ascii=False)
+        command = [sys.executable, "-I", "-X", "utf8", file_worker.__file__]
+        result = self.run(command, policy, work_dir, stdin=payload.encode("utf-8"))
+        try:
+            reply = json.loads(result.stdout)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            reply = None
+        if isinstance(reply, dict):
+            if reply.get("success") is True and result.returncode == 0 and isinstance(reply.get("data"), str):
+                return reply["data"]
+            if reply.get("success") is False and isinstance(reply.get("error"), dict):
+                error = reply["error"]
+                if error.get("message"):
+                    raise SandboxError(f"{error['code']}：{error['message']}")
+        raise SandboxError(f"文件程序未返回可靠结果（退出码 {result.returncode}），无法确认读取内容。")
 
     def run(self, command: list[str], policy: PermissionPolicy, work_dir: Path, *,
             stdin: bytes = b"", shell: bool = False) -> subprocess.CompletedProcess:

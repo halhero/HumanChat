@@ -7,9 +7,10 @@ from pathlib import Path
 
 from langchain.tools import ToolRuntime
 from langchain_core.messages import ToolMessage
-from langchain_core.tools import BaseTool, StructuredTool
+from langchain_core.tools import BaseTool, StructuredTool, tool
 
 from human_chat import local_tools
+from human_chat.local_tools import file_worker
 from human_chat.logging_config import get_logger
 from human_chat.sandbox import SandboxError
 from human_chat.tool_registry import RegisteredTool, ToolPolicy
@@ -85,6 +86,12 @@ def _bind_sandbox_entry(tool: StructuredTool, execute: Callable) -> RegisteredTo
     bound = tool.model_copy(update={"func": invoke, "coroutine": None})
     return RegisteredTool(bound, "builtin", _local_policy(tool), execution_mode="sandbox",
                           model_schema=builtin_schema(bound))
+
+
+def file_tools() -> list[StructuredTool]:
+    reader = tool(file_worker.read)
+    reader.metadata = {"humanchat_policy": {"requires_confirmation": False}}
+    return [reader]
 
 
 def bind_builtin_tools(
