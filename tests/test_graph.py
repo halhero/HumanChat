@@ -1130,6 +1130,45 @@ def test_missing_workspace_prevents_new_input_and_discards_paused_work(monkeypat
     asyncio.run(run())
 
 
+def test_abandoned_executor_is_not_replayed_after_sqlite_restart(monkeypatch, tmp_path):
+    from human_chat.conversation.models import TurnNotFoundError
+    from human_chat.messages import new_source
+
+    stub_embeddings(monkeypatch)
+    settings = isolated_settings(tmp_path)
+    model = FakeChatModel([AIMessage(content="first answer"), AIMessage(content="new answer")])
+    monkeypatch.setattr(graph_module, "create_chat_model", lambda settings: model)
+    character = Character(id="test", name="test", system_prompt="test", reply_language="zh")
+    with open_human_chat_application(settings, character=character) as before:
+        session = before.create_session()
+        list(before.stream_turn(session.id, "first", control=RunControl()))
+        source = new_source("abandoned", user_id=settings.memory_user_id, session_id=session.id)
+        config = application_module._graph_config(session.thread_id)
+        list(before._graph.stream(
+            {"question": source.content, "input_source": source.model_dump(mode="json")},
+            config=config, interrupt_before=["run_react_agent"],
+        ))
+        snapshot = before._graph.get_state(config)
+        assert snapshot.next == ("run_react_agent",) and not snapshot.interrupts
+
+    async def reopen():
+        with open_human_chat_application(settings, character=character) as after:
+            service = ConversationService(after)
+            assert await service.get_session_turn(session.id) is None
+            assert not after._graph.get_state(config).next
+            with pytest.raises(TurnNotFoundError):
+                service.submit_review("old", "approval", {"decision": "approve"})
+            assert len(model.calls) == 1
+            stream = await service.start_turn(session.id, "new")
+            events = [e async for e in service.iter_events(stream)]
+            assert events[-1].type == "turn.completed"
+            assert [m.content for m in after.get_session_with_messages(session.id)[1]] == [
+                "first", "first answer", "new", "new answer"]
+            assert len(model.calls) == 2
+            await service.shutdown()
+    asyncio.run(reopen())
+
+
 def test_cancelled_tool_review_does_not_return_from_checkpoint(monkeypatch, tmp_path):
     stub_embeddings(monkeypatch)
     monkeypatch.setattr(
@@ -1156,7 +1195,7 @@ def test_cancelled_tool_review_does_not_return_from_checkpoint(monkeypatch, tmp_
             events = [event async for event in service.iter_events(stream)]
             assert events[-1].type == "review.required" and events[-1].data["kind"] == "tool"
             assert await service.cancel_turn(stream.turn_id) == "cancelled"
-            assert application.get_pending_review(session) is None
+            assert application.recover_session_review(session) is None
             assert application._memory_worker.jobs.pending_sources() == []
             assert not application._memory.retriever.has_documents()
             assert application.get_session_with_messages(session.id)[1] == []

@@ -2,14 +2,17 @@
 
 import asyncio
 import json
-from concurrent.futures import Future
+from concurrent.futures import CancelledError, Future
 from dataclasses import dataclass
 from typing import Literal
 from uuid import uuid4
 
+from langgraph.errors import GraphDrained
+
 from human_chat.conversation.models import (
     ConversationEvent, ConversationTurn, ReviewDecisionError, ReviewNotPending, TurnStatus,
 )
+from human_chat.session_workspace import WorkspaceError, require_workspace
 from human_chat.tool_review import redact_tool_arguments
 
 
@@ -90,10 +93,30 @@ class TurnInteractions:
         # Called on the tool thread. Its sole deadline belongs to the event loop.
         future = Future()
         self._loop.call_soon_threadsafe(self._register, request, future)
-        return future.result()
+        try:
+            return future.result()
+        except CancelledError as exc:
+            raise GraphDrained("turn stopped") from exc
+
+    def check_start(self, *, approved: bool) -> None:
+        """Last check on the tool thread. Only explicit approvals recheck the directory."""
+        control = self._turn.control
+        if control is None or control.drain_requested:
+            raise GraphDrained("turn stopped")
+        if approved:
+            try:
+                require_workspace(self._turn.session_id)
+            except WorkspaceError as exc:
+                # Signal siblings immediately; only the event loop closes Futures and timers.
+                control.request_drain("workspace_unavailable")
+                self._loop.call_soon_threadsafe(self._turn.request_stop, "workspace_unavailable", exc)
+                raise GraphDrained("workspace_unavailable") from exc
+            if control.drain_requested:
+                raise GraphDrained("turn stopped")
 
     def _register(self, request, future: Future) -> None:
-        if self._turn.status != TurnStatus.RUNNING or self._turn.interactions is not self:
+        if (self._turn.status != TurnStatus.RUNNING or self._turn.interactions is not self
+                or self._turn.control.drain_requested):
             future.cancel()
             return
         item_id = None

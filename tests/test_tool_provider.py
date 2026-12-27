@@ -84,7 +84,7 @@ def test_local_policy_omissions_and_invalid_declarations(tmp_path, monkeypatch, 
     with application.open_human_chat_application(isolated_settings(tmp_path)) as app:
         session = app.create_session()
         list(app.stream_turn(session.id, "protected", control=RunControl()))
-        assert app.get_pending_review(session)["action_requests"][0]["name"] == "protected"
+        assert app.recover_session_review(session)["action_requests"][0]["name"] == "protected"
         list(app.resume_turn(session.id, {"decisions": [{"type": "reject", "message": "rejected"}]},
                              control=RunControl()))
         assert any(isinstance(msg, ToolMessage) and msg.tool_call_id == "read" and "rejected" in msg.content

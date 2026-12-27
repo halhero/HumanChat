@@ -206,12 +206,18 @@ class HumanChatApplication:
             logger.warning("Session %s has metadata but no checkpoint history.", session.id)
         return snapshot
 
-    def get_pending_review(self, session: SessionRecord) -> dict | None:
-        """Recover the review payload from the authoritative Graph checkpoint."""
+    def recover_session_review(self, session: SessionRecord) -> dict | None:
+        """Recover true interrupts, but never replay an abandoned executor invocation."""
         snapshot = self._read_session_snapshot(session)
         for pending in snapshot.interrupts:
             if isinstance(pending.value, dict):
                 return {**pending.value, "interrupt_id": pending.id}
+        if not snapshot.interrupts and snapshot.next in (("run_react_agent",), ("execute_plan_step",)):
+            source = snapshot.values.get("input_source")
+            recent = snapshot.values.get("messages", [])[-2:]
+            if (source and source["session_id"] == session.id and source["user_id"] == self._settings.memory_user_id
+                    and not any(message.id == source["id"] for message in recent)):
+                self.discard_pending_turn(session.id)
         return None
 
     def tool_availability(self, name: str, source: str) -> str:
@@ -232,6 +238,11 @@ class HumanChatApplication:
             self._graph.update_state(
                 config,
                 {
+                    "question": "",
+                    "input_source": None,
+                    "resolved_request": "",
+                    "clarification_question": "",
+                    "assistant_text": "",
                     "memory_context": {},
                     "remaining_steps": [],
                     "step_history": [],

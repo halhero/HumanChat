@@ -157,7 +157,7 @@ def test_mcp_review_reopens_from_sqlite_and_resumes_only_original_calls(monkeypa
         stream = http.post(f"/api/v1/sessions/{sid}/turns", json={"message": "remote"})
         assert "review.required" in stream.text and "test-secret" not in stream.text
         application = http.app.state.human_chat_application
-        actions = application.get_pending_review(application.get_session(sid))["action_requests"]
+        actions = application.recover_session_review(application.get_session(sid))["action_requests"]
         assert [a.get("source") for a in actions] == [
             None if outcome in {"legacy", "mixed"} else "mcp:docs", None if outcome == "legacy" else "mcp:audit"]
         assert not executed

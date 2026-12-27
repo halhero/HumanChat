@@ -59,6 +59,7 @@ class ConversationService:
         self._turns: OrderedDict[str, ConversationTurn] = OrderedDict()
         self._active_sessions: dict[str, str] = {}
         self._lock = asyncio.Lock()
+        self._closing = False
 
     async def start_turn(
         self,
@@ -76,6 +77,8 @@ class ConversationService:
 
         async with self._lock:
             await self._recover_session_review(session)
+            if self._closing:
+                raise SessionBusyError("服务正在关闭，不能开始新的对话。")
             if session_id in self._active_sessions:
                 raise SessionBusyError("该会话已有一轮对话正在进行。")
             turn = ConversationTurn(
@@ -93,7 +96,7 @@ class ConversationService:
     def submit_review(self, turn_id: str, item_id: str, payload: dict) -> None:
         """Accept one decision on the running turn without resuming the graph."""
         turn = self._require_turn(turn_id)
-        if (turn.status != TurnStatus.RUNNING or turn.interactions is None
+        if (turn.status != TurnStatus.RUNNING or turn.interactions is None or turn.control.drain_requested
                 or self._active_sessions.get(turn.session_id) != turn.id):
             raise ReviewNotPending()
         turn.interactions.submit(item_id, payload)
@@ -106,6 +109,8 @@ class ConversationService:
     ) -> ConversationStream:
         async with self._lock:
             turn = self._require_turn(turn_id)
+            if self._closing:
+                raise TurnStateError("服务正在关闭，不能继续对话。")
             if turn.status != TurnStatus.AWAITING_REVIEW or turn.pending_review is None:
                 raise TurnStateError("该对话当前不在等待确认。")
             resume_value = self._resume_value(turn.pending_review, decision, self._availability(turn.pending_review))
@@ -191,13 +196,8 @@ class ConversationService:
                 turn.pending_review = None
                 self._release_session(turn)
                 return turn.status
-            if turn.status == TurnStatus.RUNNING:
-                turn.status = TurnStatus.CANCELLING
-                turn.close_interactions()
-                if turn.control is not None:
-                    turn.control.request_drain("user_cancelled")
-                return turn.status
-            if turn.status == TurnStatus.CANCELLING:
+            if turn.status in {TurnStatus.RUNNING, TurnStatus.CANCELLING}:
+                turn.request_stop("user_cancelled")
                 return turn.status
             raise TurnStateError("该对话已经结束，无法取消。")
 
@@ -235,7 +235,7 @@ class ConversationService:
         if session_id in self._active_sessions:
             return
         payload = await asyncio.to_thread(
-            self._application.get_pending_review, session
+            self._application.recover_session_review, session
         )
         if payload is None:
             return
@@ -273,16 +273,15 @@ class ConversationService:
         except (TurnNotFoundError, TurnStateError):
             return
 
+    def begin_shutdown(self) -> None:
+        """Signal active turns before waiting for streams. Called on the owning loop."""
+        self._closing = True
+        for turn in self._turns.values():
+            turn.request_stop("application_shutdown")
+
     async def shutdown(self) -> None:
-        async with self._lock:
-            tasks = []
-            for turn in self._turns.values():
-                if turn.status in {TurnStatus.RUNNING, TurnStatus.CANCELLING}:
-                    turn.close_interactions()
-                    if turn.control is not None:
-                        turn.control.request_drain("application_shutdown")
-                    if turn.task is not None:
-                        tasks.append(turn.task)
+        self.begin_shutdown()
+        tasks = [t.task for t in self._turns.values() if t.task is not None and not t.task.done()]
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -340,22 +339,14 @@ class ConversationService:
                 await asyncio.to_thread(self._application.discard_pending_turn, turn.session_id)
             await self._finish_turn(turn, queue, TurnStatus.FAILED, workspace_error=exc)
         except GraphDrained:
-            await self._finish_turn(turn, queue, TurnStatus.CANCELLED)
+            await self._finish_stopped(turn, queue)
         except Exception:
             logger.exception("Conversation turn %s failed", turn.id)
             await self._finish_turn(turn, queue, TurnStatus.FAILED)
         else:
             async with self._lock:
-                if turn.status == TurnStatus.CANCELLING:
-                    await asyncio.to_thread(
-                        self._application.discard_pending_turn, turn.session_id
-                    )
-                    turn.status = TurnStatus.CANCELLED
-                    self._release_session(turn)
-                    queue.put_nowait(
-                        ConversationEvent("turn.cancelled", {"turn_id": turn.id})
-                    )
-                elif review is not None:
+                stopping = turn.status == TurnStatus.CANCELLING
+                if not stopping and review is not None:
                     turn.status = TurnStatus.AWAITING_REVIEW
                     turn.pending_review = review
                     queue.put_nowait(
@@ -364,12 +355,14 @@ class ConversationService:
                             {"turn_id": turn.id, **public_review(review)},
                         )
                     )
-                else:
+                elif not stopping:
                     turn.status = TurnStatus.COMPLETED
                     self._release_session(turn)
                     queue.put_nowait(
                         ConversationEvent("turn.completed", {"turn_id": turn.id})
                     )
+            if stopping:
+                await self._finish_stopped(turn, queue)
         finally:
             turn.close_interactions()
             turn.control = None
@@ -403,6 +396,12 @@ class ConversationService:
         # Keep draining the graph on cancellation without publishing further events.
         return relay_graph_events((event for event in stream if not control.drain_requested), emit)
 
+    async def _finish_stopped(self, turn, queue):
+        # The graph worker has returned; no active tool can still write this checkpoint.
+        await asyncio.to_thread(self._application.discard_pending_turn, turn.session_id)
+        status = TurnStatus.FAILED if turn.workspace_error else TurnStatus.CANCELLED
+        await self._finish_turn(turn, queue, status, workspace_error=turn.workspace_error)
+
     async def _finish_turn(
         self,
         turn: ConversationTurn,
@@ -411,10 +410,6 @@ class ConversationService:
         *,
         workspace_error: WorkspaceError | None = None,
     ) -> None:
-        if status == TurnStatus.CANCELLED:
-            await asyncio.to_thread(
-                self._application.discard_pending_turn, turn.session_id
-            )
         async with self._lock:
             turn.status = status
             self._release_session(turn)

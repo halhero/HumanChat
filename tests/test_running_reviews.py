@@ -8,20 +8,25 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+import uvicorn
 from fastapi import FastAPI
+from langgraph.errors import GraphDrained
 
+from human_chat.api.__main__ import HumanChatServer
 from human_chat.api.errors import install_exception_handlers
 from human_chat.api.routes.turns import router
 from human_chat.api.sse import _encode_event
 from human_chat.conversation.interactions import ApprovalRequest, UserInputRequest, UserInputResult
-from human_chat.conversation.models import ConversationEvent, TurnStatus
+from human_chat.conversation.models import ConversationEvent, ReviewNotPending, SessionBusyError, TurnStatus
 from human_chat.conversation.service import ConversationService
 
 
 @asynccontextmanager
 async def _running_service():
+    discarded = []
     service = ConversationService(SimpleNamespace(
-        get_session=lambda key: SimpleNamespace(id=key), get_pending_review=lambda session: None,
+        get_session=lambda key: SimpleNamespace(id=key), recover_session_review=lambda session: None,
+        discard_pending_turn=discarded.append,
     ))
     finish = Event()
 
@@ -58,6 +63,102 @@ async def _snapshot(events):
 
 def _url(turn, item):
     return f"/turns/{turn.id}/reviews/{item['item_id']}/decision"
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_uvicorn_unblocks_live_review_stream(disconnect):
+    async def scenario():
+        discarded = []
+        service = ConversationService(SimpleNamespace(
+            get_session=lambda key: SimpleNamespace(id=key), recover_session_review=lambda session: None,
+            discard_pending_turn=discarded.append,
+        ))
+
+        def wait_for_approval(turn, *_):
+            turn.interactions.request_approval(ApprovalRequest("one", "Review", ()))
+            pytest.fail("stopping is not a decision")
+
+        service._execute_phase = wait_for_approval
+        api = FastAPI()
+        api.state.conversation_service = service
+        api.include_router(router)
+        server = HumanChatServer(uvicorn.Config(api, host="127.0.0.1", port=0, log_level="error", ws="none"))
+        running = asyncio.create_task(server.serve())
+        try:
+            async with asyncio.timeout(6):
+                while not server.started:
+                    await asyncio.sleep(0.01)
+                port = server.servers[0].sockets[0].getsockname()[1]
+                async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", trust_env=False) as client:
+                    async with client.stream("POST", "/sessions/example/turns", json={"message": "test"}) as response:
+                        lines = response.aiter_lines()
+                        async for line in lines:
+                            if line == "event: review.updated":
+                                break
+                        turn = service._turns[response.headers["X-Turn-ID"]]
+                        assert turn.status == TurnStatus.RUNNING
+                        if not disconnect:
+                            server.should_exit = True
+                            assert "event: turn.cancelled" in [line async for line in lines]
+                    await asyncio.shield(turn.task)
+                    assert turn.status == TurnStatus.CANCELLED and discarded == ["example"]
+        finally:
+            server.should_exit = True
+            service.begin_shutdown()
+            await running
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("cause", ["cancel", "disconnect", "shutdown", "workspace", "workspace_shutdown"])
+def test_stop_closes_waiters_before_running_work_releases_session(cause):
+    async def scenario():
+        async with _running_service() as (service, client, finish):
+            turn, events = await _open(service, "one")
+            waiting = turn.interactions
+            b = asyncio.create_task(asyncio.to_thread(waiting.request_approval, ApprovalRequest("b", "B", ())))
+            [pending] = (await _snapshot(events))["items"]
+            c = asyncio.create_task(asyncio.to_thread(waiting.request_user_input, UserInputRequest("c", "C")))
+            assert len((await _snapshot(events))["items"]) == 2
+            d = asyncio.create_task(asyncio.to_thread(waiting.request_approval, ApprovalRequest("d", "D", ())))
+            item = (await _snapshot(events))["items"][-1]
+            assert (await client.post(_url(turn, item), json={"decision": "approve"})).status_code == 200
+            assert await d == "approve"
+            assert len((await _snapshot(events))["items"]) == 2
+            if cause == "shutdown":
+                service.begin_shutdown()
+                service.begin_shutdown()
+                with pytest.raises(SessionBusyError):
+                    await service.start_turn("other", "new")
+            elif cause == "disconnect":
+                await service.disconnect(turn.id)
+            elif cause == "cancel":
+                await service.cancel_turn(turn.id)
+            elif cause == "workspace_shutdown":
+                # Queue the directory failure, then start shutdown before the loop handles it.
+                with pytest.raises(GraphDrained):
+                    waiting.check_start(approved=True)
+                service.begin_shutdown()
+            else:
+                with pytest.raises(GraphDrained):
+                    await asyncio.to_thread(waiting.check_start, approved=True)
+            for waiter in (b, c):
+                with pytest.raises(GraphDrained):
+                    await asyncio.wait_for(waiter, 2)
+            with pytest.raises(GraphDrained):
+                waiting.check_start(approved=True)
+            with pytest.raises(ReviewNotPending):
+                service.submit_review(turn.id, pending["item_id"], {"decision": "approve"})
+            assert turn.status == TurnStatus.CANCELLING and turn.control.drain_requested
+            assert not turn.task.done() and (await service.get_session_turn("one")).id == turn.id
+            finish.set()
+            remaining = [event async for event in events]
+            if cause.startswith("workspace"):
+                assert remaining[-1].type == "turn.failed"
+                assert remaining[-1].data["code"] == "workspace_unavailable"
+            else:
+                assert remaining[-1].type == "turn.cancelled"
+            assert await service.get_session_turn("one") is None
+    asyncio.run(scenario())
 
 
 def test_independent_deadlines_and_original_stream(monkeypatch):

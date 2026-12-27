@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 if TYPE_CHECKING:
     from human_chat.conversation.interactions import TurnInteractions
+    from human_chat.session_workspace import WorkspaceError
 
 STREAM_END = object()
 
@@ -126,6 +127,19 @@ class ConversationTurn:
     interactions: TurnInteractions | None = None
     control: RunControl | None = None
     task: asyncio.Task | None = None
+    workspace_error: WorkspaceError | None = None
+
+    def request_stop(self, reason: str, error: WorkspaceError | None = None) -> None:
+        if self.status not in {TurnStatus.RUNNING, TurnStatus.CANCELLING}:
+            return
+        # A tool thread may already have signalled drain before its queued error arrives.
+        if error is not None:
+            self.workspace_error = error
+        if self.status == TurnStatus.CANCELLING:
+            return
+        self.status = TurnStatus.CANCELLING
+        self.control.request_drain(reason)
+        self.close_interactions()
 
     def close_interactions(self) -> None:
         if self.interactions is not None:
