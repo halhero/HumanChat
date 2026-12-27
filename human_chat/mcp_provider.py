@@ -21,6 +21,9 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated, Any
 
+import anyio
+import httpx
+from langchain_core.messages import ToolMessage
 from langchain_core.tools import InjectedToolArg
 
 from human_chat.logging_config import get_logger
@@ -53,6 +56,51 @@ class McpDependencyError(RuntimeError):
 
 class McpOperationTimeout(RuntimeError):
     """MCP 工具发现或调用超过了配置的最长等待时间。"""
+
+
+def _merge_mcp_result(content, artifact):
+    structured = artifact.get("structured_content") if artifact else None
+    if structured is None:
+        return content, artifact
+    # Compare complete text blocks only, not a summary or a JSON fragment.
+    encoded = json.dumps(structured, ensure_ascii=False, sort_keys=True)
+    for block in content:
+        if block["type"] != "text":
+            continue
+        try:
+            value = json.loads(block["text"])
+        except json.JSONDecodeError:
+            continue
+        if json.dumps(value, ensure_ascii=False, sort_keys=True) == encoded:
+            return content, artifact
+    return [*content, {"type": "text", "text": encoded}], artifact
+
+
+def _transport_failure(error):
+    from mcp.shared.exceptions import McpError
+
+    # The SDK opens transports inside AnyIO task groups. Do not treat an
+    # unrelated programming error or a graph control signal as a tool result.
+    if isinstance(error, ExceptionGroup):
+        reasons = dict.fromkeys(_transport_failure(exc) for exc in error.exceptions)
+        return "；".join(reasons)
+    # ClientSession.initialize uses a plain RuntimeError for this handshake failure.
+    if isinstance(error, RuntimeError) and str(error).startswith("Unsupported protocol version from the server:"):
+        return "MCP 初始化失败，服务协议版本不受支持，未发出业务请求。"
+    if isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout, ConnectionRefusedError)):
+        return "MCP 连接失败，未发出业务请求。"
+    if isinstance(error, (McpOperationTimeout, httpx.TimeoutException, TimeoutError)):
+        reason = "等待 MCP 响应超时"
+    elif isinstance(error, McpError):
+        reason = f"MCP 服务报告错误：{error.error.message}"
+    elif isinstance(error, httpx.HTTPStatusError):
+        reason = f"MCP 服务返回 HTTP {error.response.status_code}"
+    elif isinstance(error, (httpx.HTTPError, anyio.EndOfStream, anyio.BrokenResourceError,
+                            anyio.ClosedResourceError, OSError, EOFError)):
+        reason = f"MCP 通信失败（{type(error).__name__}）"
+    else:
+        raise error
+    return f"{reason}，执行结果未知，请先核实操作是否已生效。"
 
 
 class McpAsyncBridge:
@@ -348,15 +396,29 @@ class McpToolProvider:
         if coroutine is None or getattr(tool, "func", None) is not None:
             return
 
+        from mcp.shared.exceptions import McpError
+
+        registered_name = tool.name
+
         def invoke_sync(
             runtime: Annotated[object | None, InjectedToolArg()] = None,
             **arguments,
         ):
-            return self._bridge.run(
-                coroutine(runtime=runtime, **arguments),
-                timeout=timeout,
-                operation=f"MCP 工具 '{server_name}:{original_name}' 调用",
-            )
+            try:
+                result = self._bridge.run(
+                    coroutine(runtime=runtime, **arguments),
+                    timeout=timeout,
+                    operation=f"MCP 工具 '{server_name}:{original_name}' 调用",
+                )
+            except (ExceptionGroup, McpError, RuntimeError, httpx.HTTPError, OSError, EOFError,
+                    anyio.EndOfStream, anyio.BrokenResourceError, anyio.ClosedResourceError) as exc:
+                if runtime is None:  # Direct invocation outside ToolNode has no call ID.
+                    raise
+                return ToolMessage(
+                    content=_transport_failure(exc), status="error", name=registered_name,
+                    tool_call_id=runtime.tool_call_id,
+                ), None
+            return _merge_mcp_result(*result)
 
         # StructuredTool 同时允许 func 和 coroutine。只填充缺失的 func，不覆盖
         # Adapter 未来可能提供的原生同步实现。
