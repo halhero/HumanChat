@@ -195,7 +195,6 @@ function Workspace({ snapshot, onSaved }: {snapshot: SettingsSnapshot | null; on
           key={currentTurnId + ":" + (review.kind === "tool" ? review.items[0].id : review.kind)}
           assistantMode={mode === "assistant"}
           turnId={currentTurnId}
-          listeningAllowed={listeningAllowed}
           review={review}
           submitting={busy}
           onDecision={(decision) => void submitReview(decision)}

@@ -100,13 +100,10 @@ async def listen(ws: WebSocket):
         return
     await ws.accept()
     try:
-        query = ws.query_params
-        review = bool(query)
-        if review and (len(query.multi_items()) != 2 or not query.get("turn_id")
-                       or not query.get("item_id")):
-            raise ListenError("审核项标识无效。")
+        # A legacy review socket must never be reinterpreted as a chat utterance.
+        if ws.query_params:
+            raise ListenError("实时语音只用于聊天，不接受审批参数。")
         speaker = _speaker(ws)
-        state = ws.app.state
         if not await _check_realtime_voice_ready(ws, speaker):
             raise ListenError("实时语音尚未就绪，请检查启动配置、声纹录入与校准。")
 
@@ -124,19 +121,11 @@ async def listen(ws: WebSocket):
         async def partial(text):
             await ws.send_json({"type": "partial", "text": text})
 
-        settings = state.settings
+        settings = ws.app.state.settings
         text = await asyncio.wait_for(verified_text(
             speaker, frames(), settings.stt_max_audio_bytes, settings.stt_api_key, partial,
         ), timeout=settings.stt_timeout_seconds)
-        if review:
-            decision = await state.conversation_service.classify_review_speech(
-                query["turn_id"], query["item_id"], text,
-            )
-            if decision not in ("approve", "reject"):
-                raise ListenError("未取得有效的审核结果。")
-            await ws.send_json({"type": "decision", "text": decision})
-        else:
-            await ws.send_json({"type": "final", "text": text})
+        await ws.send_json({"type": "final", "text": text})
     except WebSocketDisconnect:
         return
     except Exception as exc:

@@ -74,7 +74,9 @@ and cutoff (no score for an insufficient window), not audio or transcript.
 
 One socket owns one utterance. Only a passing prefix opens the provider stream.
 Only a client finish, completed provider transcript and passing whole-utterance
-check can emit a final result. Review mode instead classifies that text for its
-specific turn and pause-bound item, and returns a decision without resuming the
-turn. Measure time from speech onset to the first displayed partial separately
+check can emit a final result. The assistant stops listening while a tool review
+or a request for user input is open. Use the on-screen controls to decide or
+type an answer. The chat-only `/voice/listen` socket rejects legacy review
+parameters before processing audio; it cannot return an approval decision.
+Measure time from speech onset to the first displayed partial separately
 in a live browser run; offline extraction timings do not measure it.

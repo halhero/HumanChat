@@ -10,12 +10,10 @@ const MAX_SPEECH_MS = 30_000;
 
 export function useAssistantListening(
   enabled: boolean, onPartial: (s: string) => void, onFinal: (s: string) => void,
-  onError: (s: string) => void, scope: string, review?: { turnId: string; itemId: string },
+  onError: (s: string) => void, scope: string,
 ) {
   const handlers = useRef({ onPartial, onFinal, onError });
   useLayoutEffect(() => { handlers.current = { onPartial, onFinal, onError }; });
-  const turnId = review?.turnId;
-  const itemId = review?.itemId;
   useLayoutEffect(() => {
     if (!enabled) return;
     const controller = new AbortController();
@@ -48,10 +46,6 @@ export function useAssistantListening(
     const start = () => {
       const url = new URL(API_BASE + "/voice/listen", window.location.href);
       url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-      if (itemId && turnId) {
-        url.searchParams.set("turn_id", turnId);
-        url.searchParams.set("item_id", itemId);
-      }
       const current = new WebSocket(url);
       socket = current;
       waiting = prefix;
@@ -67,11 +61,11 @@ export function useAssistantListening(
         const packet = JSON.parse(event.data);
         if (packet.type === "partial") handlers.current.onPartial(packet.text);
         else if (packet.type === "error") fail(packet.text);
-        else if (finishing && (itemId ? packet.type === "decision" : packet.type === "final")) {
+        else if (finishing && packet.type === "final") {
           const value = typeof packet.text === "string" ? packet.text.trim() : "";
           reset();
           if (value) {
-            controller.abort(); // release tracks before sending a message or deciding an item
+            controller.abort(); // Release tracks before sending a message.
             handlers.current.onFinal(value);
           }
         }
@@ -106,5 +100,5 @@ export function useAssistantListening(
       if (!controller.signal.aborted) handlers.current.onError("无法启动麦克风，请检查权限，或使用文字输入。");
     });
     return () => { controller.abort(); reset(); };
-  }, [enabled, scope, turnId, itemId]);
+  }, [enabled, scope]);
 }

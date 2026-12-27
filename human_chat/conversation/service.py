@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-from typing import AsyncIterator, Literal
+from typing import AsyncIterator
 from uuid import uuid4
 
 from langgraph.errors import GraphDrained
@@ -35,7 +35,6 @@ from human_chat.conversation.protocol import (
     create_pending_review,
     relay_graph_events,
     public_review,
-    public_tool_item,
 )
 from human_chat.logging_config import get_logger
 from human_chat.session_models import SessionRecord, now_local
@@ -171,26 +170,6 @@ class ConversationService:
             raise ReviewDecisionError("用户输入请求只支持回答或停止。")
 
         raise ReviewDecisionError("无法识别确认请求。")
-
-    async def classify_review_speech(
-        self, turn_id: str, item_id: str, text: str,
-    ) -> Literal["approve", "reject"]:
-        """Interpret verified final speech; never submit or resume a review here."""
-        if not text.strip():
-            raise ReviewDecisionError("没有有效审核发言。")
-        async with self._lock:
-            turn = self._require_turn(turn_id)
-            review = turn.pending_review
-            if turn.status != TurnStatus.AWAITING_REVIEW or not isinstance(review, ToolReview):
-                raise TurnStateError("当前没有待确认的工具。")
-            item = next((it for it in review.items if it.id == item_id), None)
-            if item is None:
-                raise ReviewDecisionError("当前待审批次中没有该工具。")
-        decision = await asyncio.to_thread(self._application.interpret_review_speech, public_tool_item(item), text.strip())
-        async with self._lock:
-            if turn.pending_review is not review:
-                raise TurnStateError("该审核请求已经结束。")
-        return decision
 
     def _availability(self, review: PendingReview) -> dict[str, str]:
         if not isinstance(review, ToolReview):

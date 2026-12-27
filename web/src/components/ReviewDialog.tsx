@@ -7,21 +7,19 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
-import { useAssistantListening } from "../hooks/useAssistantListening";
 import type { ReviewDecision, ReviewItem, ReviewRequest, ToolItemDecision, ToolReviewRequest } from "../types";
 
 interface ReviewDialogProps {
   review: ReviewRequest;
   assistantMode: boolean;
   turnId: string | null;
-  listeningAllowed: boolean;
   submitting: boolean;
   onDecision: (decision: ReviewDecision) => void;
 }
 
 export function ReviewDialog({
   review,
-  assistantMode, turnId, listeningAllowed,
+  assistantMode, turnId,
   submitting,
   onDecision,
 }: ReviewDialogProps) {
@@ -34,7 +32,7 @@ export function ReviewDialog({
 
   if (review.kind === "tool") {
     if ((assistantMode || restoringBatch) && turnId) return <ItemSequence key={turnId + review.items[0].id}
-      review={review} turnId={turnId} submitting={submitting} listeningAllowed={listeningAllowed}
+      review={review} submitting={submitting}
       onDecision={onDecision}/>;
     return (
       <DialogFrame
@@ -122,8 +120,8 @@ export function ReviewDialog({
   }
 }
 
-function ItemSequence({ review, turnId, submitting, listeningAllowed, onDecision }: {
-  review: ToolReviewRequest; turnId: string; submitting: boolean; listeningAllowed: boolean;
+function ItemSequence({ review, submitting, onDecision }: {
+  review: ToolReviewRequest; submitting: boolean;
   onDecision: (decision: ReviewDecision) => void;
 }) {
   const [choices, setChoices] = useState<ToolItemDecision[]>([]);
@@ -142,8 +140,8 @@ function ItemSequence({ review, turnId, submitting, listeningAllowed, onDecision
   return <DialogFrame icon={<ShieldAlert size={20}/>} title={review.title}
     description={item ? `第 ${review.items.indexOf(item) + 1} / ${review.items.length} 项` : "本批审核已齐全"}>
     {review.items.filter(it => it.availability === "unavailable").map(it => <UnavailableTool key={it.id} item={it}/>)}
-    {item ? <CurrentTool key={item.id} item={item} turnId={turnId} submitting={submitting}
-      listen={listeningAllowed && !submitting} choose={decision => setChoices([...choices, { id: item.id, decision }])}/>
+    {item ? <CurrentTool key={item.id} item={item} submitting={submitting}
+      choose={decision => setChoices([...choices, { id: item.id, decision }])}/>
       : sent.current && !submitting
         ? <button type="button" onClick={() => onDecision({ items: settled })}>重新提交整批决定</button>
         : <p role="status">正在提交整批决定</p>}
@@ -157,24 +155,20 @@ export function UnavailableTool({ item }: { item: ReviewItem }) {
   </div>;
 }
 
-function CurrentTool({ item, turnId, submitting, listen, choose }: {
-  item: ReviewItem; turnId: string; submitting: boolean; listen: boolean;
+function CurrentTool({ item, submitting, choose }: {
+  item: ReviewItem; submitting: boolean;
   choose: (choice: "approve" | "reject") => void;
 }) {
   const decided = useRef(false);
-  const [feedback, setFeedback] = useState("");
   const decide = (decision: "approve" | "reject") => {
     if (decided.current || submitting || (decision === "approve" && item.availability === "recovering")) return;
     decided.current = true;
     choose(decision);
   };
-  useAssistantListening(listen, setFeedback, s => decide(s === "approve" ? "approve" : "reject"),
-    setFeedback, item.id, { turnId, itemId: item.id });
   return <>
     <div className="review-item"><strong>{item.title}</strong>
       <p>{item.description}</p>{item.details && <pre>{JSON.stringify(item.details, null, 2)}</pre>}</div>
     {item.availability === "recovering" && <p role="status">正在恢复原工具，可先拒绝。</p>}
-    {feedback && <p role="status">{feedback}</p>}
     <div className="review-dialog__actions">
       <button className="secondary-button" disabled={submitting} onClick={() => decide("reject")}><X size={17}/>拒绝</button>
       <button className="primary-button" disabled={submitting || item.availability === "recovering"} onClick={() => decide("approve")}><Check size={17}/>同意</button>

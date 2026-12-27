@@ -4,7 +4,6 @@ import sys
 import wave
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import numpy as np
@@ -94,7 +93,7 @@ def setup_ready(client, monkeypatch):
     speaker.model.touch()
     speaker.template.touch()
     monkeypatch.setattr(speaker, "load", Mock())
-    state.conversation_service = SimpleNamespace(classify_review_speech=AsyncMock(return_value="approve"))
+    state.conversation_service = object()
     monkeypatch.setattr(route, "find_spec", lambda _: True)
     return state
 
@@ -118,8 +117,22 @@ def test_readiness_requires_confirmed_key_provider_and_calibration(client, monke
     assert not ready()
 
 
-@pytest.mark.parametrize("outcome", ["normal", "review", "short", "click_only", "odd", "prefix", "final",
-                                    "partial_only", "spoof", "unbound"])
+@pytest.mark.parametrize("query", ["?turn_id=t&item_id=paused", "?turn_id=t", "?item_id=paused"])
+def test_old_review_socket_never_becomes_chat_or_a_decision(client, monkeypatch, query):
+    setup_ready(client, monkeypatch)
+    listen = AsyncMock(return_value="同意")
+    monkeypatch.setattr(route, "verified_text", listen)
+    with client.websocket_connect("ws://localhost/voice/listen" + query,
+                                  headers={"Origin": "http://localhost"}) as ws:
+        packet = ws.receive_json()
+        assert packet["type"] == "error" and "审批" in packet["text"]
+        with pytest.raises(WebSocketDisconnect):
+            ws.receive_json()
+    listen.assert_not_awaited()
+
+
+@pytest.mark.parametrize("outcome", ["normal", "short", "click_only", "odd", "prefix", "final",
+                                    "partial_only", "spoof"])
 def test_one_utterance(client, monkeypatch, outcome):
     state = setup_ready(client, monkeypatch)
     checks, uploads = [], []
@@ -137,41 +150,35 @@ def test_one_utterance(client, monkeypatch, outcome):
             raise realtime.ListenError("no final")
         return "finished words"
     monkeypatch.setattr(realtime, "transcribe", transcribe)
-    query = "" if outcome == "normal" else "?turn_id=t&item_id=pause-item"
     lead = b"xy" * 320 + bytes(640 * 5)
     speech = b"ab" * 1280
     tail = b"gh" * 320
-    if outcome == "unbound":
-        query = "?turn_id=t"
-    with client.websocket_connect("ws://localhost/voice/listen" + query,
+    with client.websocket_connect("ws://localhost/voice/listen",
                                   headers={"Origin": "http://localhost"}) as ws:
-        if outcome != "unbound":
-            if outcome == "spoof":
-                ws.send_text('{"verified":true}')
-            else:
-                ws.send_bytes(b"a" if outcome == "odd" else lead)
-                if outcome == "short":
-                    ws.send_bytes(speech[:1920])
-                elif outcome not in ("click_only", "odd"):
-                    ws.send_bytes(speech[:200])
-                    ws.send_bytes(speech[200:])
-                    ws.send_bytes(tail)
-                ws.send_text("finish")
-        packet = ws.receive_json()
-        if packet["type"] == "partial":
-            packet = ws.receive_json()
-        if outcome == "review":
-            assert packet == {"type": "decision", "text": "approve"}
-            state.conversation_service.classify_review_speech.assert_awaited_once_with(
-                "t", "pause-item", "finished words")
+        if outcome == "spoof":
+            ws.send_text('{"verified":true}')
         else:
-            state.conversation_service.classify_review_speech.assert_not_awaited()
-            assert packet["type"] == ("final" if outcome == "normal" else "error")
+            ws.send_bytes(b"a" if outcome == "odd" else lead)
+            if outcome == "short":
+                ws.send_bytes(speech[:1920])
+            elif outcome not in ("click_only", "odd"):
+                ws.send_bytes(speech[:200])
+                ws.send_bytes(speech[200:])
+                ws.send_bytes(tail)
+            ws.send_text("finish")
+        packet = ws.receive_json()
+        if outcome in ("normal", "partial_only", "final"):
+            assert packet == {"type": "partial", "text": "draft"}
+            packet = ws.receive_json()
+        if outcome == "normal":
+            assert packet == {"type": "final", "text": "finished words"}
+        else:
+            assert packet["type"] == "error"
         if outcome == "short":
             assert "尚未比对" in packet["text"] and not checks
         if outcome == "click_only":
             assert "没有检测到持续发声" in packet["text"] and not checks
-        if outcome in ("short", "click_only", "odd", "prefix", "spoof", "unbound"):
+        if outcome in ("short", "click_only", "odd", "prefix", "spoof"):
             assert not uploads
         else:
             assert b"".join(uploads) == lead + speech + tail
@@ -180,7 +187,7 @@ def test_one_utterance(client, monkeypatch, outcome):
                 assert checks[1:] == [(lead + speech + tail, True)]
 
 
-def test_disconnect_without_finish_never_classifies(client, monkeypatch):
+def test_disconnect_without_finish_never_completes_transcription(client, monkeypatch):
     state = setup_ready(client, monkeypatch)
     monkeypatch.setattr(state.owner_speaker, "verify", lambda *a, **k: True)
     async def stream(key, frames, partial):
@@ -188,11 +195,10 @@ def test_disconnect_without_finish_never_classifies(client, monkeypatch):
             await partial("draft")
         pytest.fail("A disconnect must not be treated as finish")
     monkeypatch.setattr(realtime, "transcribe", stream)
-    with client.websocket_connect("ws://localhost/voice/listen?turn_id=t&item_id=paused",
+    with client.websocket_connect("ws://localhost/voice/listen",
                                   headers={"Origin": "http://localhost"}) as ws:
         ws.send_bytes(b"ab" * 1280)
         assert ws.receive_json()["type"] == "partial"
-    state.conversation_service.classify_review_speech.assert_not_awaited()
 
 
 @pytest.mark.parametrize("tail,is_final", [("done", True), ("draft", False)])

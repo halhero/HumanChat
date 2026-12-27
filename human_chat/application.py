@@ -10,7 +10,6 @@ from langgraph.runtime import RunControl
 from langgraph.types import Command
 
 from human_chat.agent.graph import build_graph
-from human_chat.assistant.review import SpokenReviewClassifier
 from human_chat.character import Character, load_character
 from human_chat.checkpointing import CheckpointerResource, open_checkpointer
 from human_chat.config import Settings
@@ -108,7 +107,6 @@ class HumanChatApplication:
         self._tool_registry = tool_registry
         self._voice = voice
         self._memory_worker = memory_worker
-        self._spoken_review = SpokenReviewClassifier(settings)
 
     def status(self) -> ApplicationStatus:
         return ApplicationStatus(
@@ -218,9 +216,6 @@ class HumanChatApplication:
 
     def tool_availability(self, name: str, source: str) -> str:
         return self._tool_registry.availability(name, source)
-
-    def interpret_review_speech(self, item: dict, text: str) -> Literal["approve", "reject"]:
-        return self._spoken_review.classify(item, text)
 
     def discard_pending_turn(self, session_id: str) -> None:
         """Finish a stopped conversation phase without running pending tools.

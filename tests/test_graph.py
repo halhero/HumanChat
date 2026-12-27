@@ -1150,17 +1150,6 @@ def test_successive_item_reviews_and_ephemeral_bilingual_reply(monkeypatch, tmp_
                 with pytest.raises(ReviewDecisionError):
                     await service.resume_turn(stream.turn_id, decision=ItemizedReviewRequest(
                         items=[{"id": item, "decision": "approve"} for item in ids]))
-            active = events[-1].data["items"][1]
-            for outcome, expected in [("approve", "approve"), ("reject", "reject"), ("unclear", "reject"),
-                                      ("invalid", "reject"), ("error", "reject")]:
-                def classify(messages):
-                    assert json.loads(messages[-1].content) == {"item": active, "utterance": "fixture"}
-                    if outcome == "error":
-                        raise RuntimeError("provider unavailable")
-                    return {"intent": outcome}
-
-                app._spoken_review._model = SimpleNamespace(invoke=classify)
-                assert await service.classify_review_speech(stream.turn_id, second, "fixture") == expected
             assert not calls
             resumed = await service.resume_turn(stream.turn_id, decision=ItemizedReviewRequest(items=[
                 {"id": second, "decision": "approve"}, {"id": first, "decision": "reject"}]))
@@ -1168,8 +1157,6 @@ def test_successive_item_reviews_and_ephemeral_bilingual_reply(monkeypatch, tmp_
             third = events[-1].data["items"][0]["id"]
             assert third not in (first, second)
             assert calls == ["second"]
-            with pytest.raises(ReviewDecisionError):
-                await service.classify_review_speech(stream.turn_id, first, "yes")
             with pytest.raises(ReviewDecisionError):
                 await service.resume_turn(stream.turn_id, decision=ItemizedReviewRequest(
                     items=[{"id": first, "decision": "approve"}]))
