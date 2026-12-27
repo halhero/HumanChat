@@ -12,6 +12,7 @@ from langgraph.func import task
 from langgraph.types import Command
 from pydantic import TypeAdapter
 
+from human_chat.agent.model_response import checked_model_response
 from human_chat.context.execution_tools import prepare_model_request
 from human_chat.conversation.interactions import ApprovalRequest
 from human_chat.tool_permissions import (
@@ -53,7 +54,7 @@ def _bind_calls(response, entries, schemas):
             continue
         for call in message.tool_calls:
             name = call["name"]
-            if name not in entries:
+            if name not in parameters:
                 continue
             entry = entries[name]
             params = parameters[name]
@@ -177,8 +178,8 @@ class ExecutorReview(AgentMiddleware):
 
     def wrap_model_call(self, request, handler):
         prepared, entries = prepare_model_request(request, self.registry, self.settings)
-        response = handler(prepared)
-        records = _bind_calls(response, entries, prepared.tools)
+        response, schemas = checked_model_response(prepared, handler, self.settings)
+        records = _bind_calls(response, entries, schemas)
         return ExtendedModelResponse(response, Command(update={"tool_call_states": records}))
 
     def _entry(self, call, record):

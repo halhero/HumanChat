@@ -8,6 +8,7 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from langgraph.errors import GraphBubbleUp
 
+from human_chat.agent.model_response import StepSubmissionError
 from human_chat.agent.plan_execute.prompts import PLAN_STEP_PROMPT
 from human_chat.agent.state import ChatState
 from human_chat.context.request import assemble_plan_request
@@ -74,6 +75,8 @@ def build_step_node(llm, settings, base_tools, tool_registry, memory_service, re
                 if isinstance(message, AIMessage)
                 for tool_call in message.tool_calls
             )
+        except StepSubmissionError as exc:
+            submission = StepResultSubmission(status="failed", result=str(exc))
         except ToolCallLimitExceededError:
             submission = StepResultSubmission(
                 status="failed",

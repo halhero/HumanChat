@@ -65,6 +65,10 @@ def prepare_model_request(request, registry: ToolRegistry, settings):
             content = visible.instructions + system.content.removeprefix(initial.instructions)
             messages = [system.model_copy(update={"content": content}), *messages[1:]]
     prepared = request.override(messages=messages, tools=visible.schemas)
-    inputs = ([prepared.system_message] if prepared.system_message else []) + prepared.messages
-    check_request_budget(inputs, prepared.tools, settings, response_format=prepared.response_format)
+    check_model_budget(prepared, settings)
     return prepared, visible.entries
+
+
+def check_model_budget(request, settings):
+    inputs = ([request.system_message] if request.system_message else []) + request.messages
+    check_request_budget(inputs, request.tools, settings, response_format=request.response_format)
