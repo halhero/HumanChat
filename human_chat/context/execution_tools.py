@@ -30,7 +30,8 @@ def _instructions(entries: dict[str, RegisteredTool], work_dir: Path) -> str:
     if shell:
         lines.append(
             "shell：每次从会话工作目录启动，切换目录不影响下次。命令及子进程默认可读写会话工作目录，"
-            "其他位置默认只读，默认断网。按命令判断操作审批。已有权限足够时省略 permission_request；"
+            "其他位置默认只读，默认断网。按命令判断操作审批。命令失败可能已部分生效，重试前先核实结果。"
+            "已有权限足够时省略 permission_request；"
             "否则只申请本次最小必要范围，逐项说明目的。文件权限："
             + "、".join(f"{level} 为{meaning}" for level, meaning in FILE_ACCESS.items())
             + f"。联网获批后{NETWORK_ACCESS}。"

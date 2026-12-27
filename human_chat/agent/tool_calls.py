@@ -16,6 +16,7 @@ from pydantic import TypeAdapter
 from human_chat.agent.model_response import checked_model_response
 from human_chat.context.execution_tools import prepare_model_request
 from human_chat.conversation.interactions import ApprovalRequest
+from human_chat.powershell import read_only_command
 from human_chat.tool_permissions import (
     PermissionDenied, PermissionPolicy, PermissionRequest, builtin_policy, permission_delta, resolve_target,
 )
@@ -113,6 +114,8 @@ def _prepare_call(record, args, work_dir, settings):
         prepared["resolved_path"] = str(resolve_target(args["path"], work_dir))
     elif not isinstance(args["command"], str) or not args["command"].strip():
         raise PermissionDenied("command 必须是非空命令")
+    else:
+        prepared["requires_confirmation"] = not read_only_command(args["command"], work_dir)
     base = builtin_policy(settings, work_dir, shell=name == "shell")
     evaluation = _evaluate_access(base, name, prepared.get("resolved_path"), permissions).result()
     if "error" in evaluation:

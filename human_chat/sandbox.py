@@ -12,7 +12,11 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import Lock
 
 from human_chat.local_tools import file_worker
-from human_chat.tool_permissions import PermissionPolicy
+from human_chat.logging_config import get_logger
+from human_chat.powershell import PowerShell, candidates
+from human_chat.tool_permissions import PermissionPolicy, builtin_policy
+
+logger = get_logger(__name__)
 
 
 class SandboxError(Exception):
@@ -117,8 +121,47 @@ class SandboxExecutor:
 
     def __init__(self, executable: Path | None = None):
         self.executable = executable
+        self.powershell: PowerShell | None = None
+
+    def select_powershell(self, settings) -> PowerShell | None:
+        """Startup selection, before registration. Probe only the interpreter, never user input."""
+        self.powershell = None
+        try:
+            with TemporaryDirectory() as directory:
+                work = Path(directory) / "probe"
+                work.mkdir()
+                policy = builtin_policy(settings, work, shell=True)
+                for candidate in candidates():
+                    try:
+                        result = self.run(candidate.argv("$PSVersionTable.PSVersion.ToString()"),
+                                          policy, work, shell=True)
+                    except SandboxError as exc:
+                        logger.warning("PowerShell probe failed for %s: %s", candidate.executable, exc)
+                        continue
+                    version = result.stdout.decode("utf-8-sig", errors="replace").strip()
+                    if result.returncode == 0 and version.startswith(candidate.version + "."):
+                        self.powershell = PowerShell(candidate.executable, version)
+                        break
+                    logger.warning("PowerShell unavailable in MXC: %s (exit %s)",
+                                   candidate.executable, result.returncode)
+        except OSError as exc:
+            logger.warning("PowerShell probe failed: %s", exc)
+        return self.powershell
 
     def execute(self, tool_name: str, arguments: dict, policy: PermissionPolicy, work_dir: Path) -> str:
+        if tool_name == "shell":
+            if self.powershell is None:
+                raise SandboxError("没有可用的 PowerShell，本次未执行。")
+            command = self.powershell.argv(arguments["command"])
+            result = self.run(command, policy, work_dir, shell=True)
+            text = result.stdout.decode("utf-8-sig", errors="replace")
+            if result.stderr:
+                text += "\n标准错误：" + result.stderr.decode("utf-8-sig", errors="replace")
+            if result.returncode or result.stderr.strip():
+                raise SandboxError(
+                    f"命令退出码 {result.returncode}。可能已部分执行，无法确认哪些修改已生效，请先核实结果。\n{text}"
+                )
+            return text or "命令退出码 0，无输出。"
         if tool_name in {"write", "edit"}:
             with _claim_target(Path(arguments["path"])):
                 return self._file(tool_name, arguments, policy, work_dir)

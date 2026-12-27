@@ -12,6 +12,7 @@ from langchain_core.tools import BaseTool, StructuredTool, tool
 from human_chat import local_tools
 from human_chat.local_tools import file_worker
 from human_chat.logging_config import get_logger
+from human_chat.powershell import PowerShell
 from human_chat.sandbox import SandboxError
 from human_chat.tool_registry import RegisteredTool, ToolPolicy
 from human_chat.tool_schema import builtin_schema
@@ -92,6 +93,15 @@ def file_tools() -> list[StructuredTool]:
     reader = tool(file_worker.read)
     reader.metadata = {"humanchat_policy": {"requires_confirmation": False}}
     return [reader, tool(file_worker.write), tool(file_worker.edit)]
+
+
+def shell_tool(interpreter: PowerShell) -> StructuredTool:
+    return StructuredTool(
+        name="shell",
+        description=f"使用 PowerShell {interpreter.version} 在本次会话工作目录执行命令，按完整命令判断审批。",
+        args_schema={"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]},
+        metadata={"supports_permission_request": True},
+    )
 
 
 def bind_builtin_tools(
