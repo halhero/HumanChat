@@ -1,12 +1,17 @@
 import {
   Check,
+  ChevronLeft,
+  ChevronRight,
   MessageSquareText,
+  RotateCw,
   Send,
   ShieldAlert,
+  Square,
   X,
 } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
+import type { useRunningReviews } from "../hooks/useRunningReviews";
 import type { ReviewDecision, ReviewItem, ReviewRequest, ToolItemDecision, ToolReviewRequest } from "../types";
 
 interface ReviewDialogProps {
@@ -174,6 +179,57 @@ function CurrentTool({ item, submitting, choose }: {
       <button className="primary-button" disabled={submitting || item.availability === "recovering"} onClick={() => decide("approve")}><Check size={17}/>同意</button>
     </div>
   </>;
+}
+
+export function RunningReviewDialog({ reviews, onStop }: {
+  reviews: ReturnType<typeof useRunningReviews>;
+  onStop: () => void;
+}) {
+  const { current, notice, count, index, move, submit } = reviews;
+  if (!current) return notice ? <p className="review-notice" role="status">{notice}</p> : null;
+  const { item, draft, retry, error } = current;
+  const sending = !!current.sending;
+  const question = item.kind === "user_input";
+  return <DialogFrame
+    icon={question ? <MessageSquareText size={20}/> : <ShieldAlert size={20}/>}
+    title={question ? "需要你的回答" : item.title}
+    description={question ? item.question : "本次工具调用"}
+  >
+    <div className="review-navigation">
+      <button type="button" title="停止任务" aria-label="停止任务" onClick={onStop}><Square size={16}/></button>
+      {count > 1 && <nav aria-label="待处理项">
+        <button type="button" aria-label="上一项" title="上一项" disabled={!index} onClick={() => move(index - 1)}>
+          <ChevronLeft size={18}/>
+        </button>
+        <span>{index + 1} / {count}</span>
+        <button type="button" aria-label="下一项" title="下一项" disabled={index === count - 1} onClick={() => move(index + 1)}>
+          <ChevronRight size={18}/>
+        </button>
+      </nav>}
+    </div>
+    {question ? <label className="review-dialog__input">回答
+      <textarea key={item.item_id} value={draft} disabled={sending || !!retry}
+        onChange={event => reviews.draft(event.target.value)} />
+    </label> : <dl className="review-fields">
+      {item.details.map(({ label, value }, i) => <div key={i}><dt>{label}</dt><dd>{value}</dd></div>)}
+    </dl>}
+    {notice && <p role="status">{notice}</p>}
+    {error && <p role="alert" className="review-error">{error}</p>}
+    <div className="review-dialog__actions">
+      {retry ? <button className="primary-button" disabled={sending} onClick={() => void submit(retry)}>
+        <RotateCw size={16}/>重试原决定
+      </button> : <>
+        <button className="secondary-button" disabled={sending}
+          onClick={() => void submit({ decision: question ? "decline" : "reject" })}>
+          <X size={16}/>{question ? "拒绝回答" : "拒绝"}
+        </button>
+        <button className="primary-button" disabled={sending || (question && !draft.trim())}
+          onClick={() => void submit(question ? { decision: "respond", message: draft } : { decision: "approve" })}>
+          {question ? <Send size={16}/> : <Check size={16}/>}{question ? "回答" : "批准"}
+        </button>
+      </>}
+    </div>
+  </DialogFrame>;
 }
 
 interface DialogFrameProps {

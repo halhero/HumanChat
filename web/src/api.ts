@@ -1,5 +1,6 @@
 import type {
   ConversationEvent,
+  ItemDecision,
   ReviewDecision,
   SessionDetail,
   SessionSummary,
@@ -18,6 +19,7 @@ interface SessionListResponse {
 
 interface ApiErrorEnvelope {
   error?: {
+    code?: string;
     message?: string;
   };
 }
@@ -34,6 +36,7 @@ export class ApiError extends Error {
   constructor(
     message: string,
     readonly status: number,
+    readonly code?: string,
   ) {
     super(message);
     this.name = "ApiError";
@@ -68,10 +71,17 @@ export function getSessionTurn(sessionId: string, signal?: AbortSignal) {
   );
 }
 
-export function cancelTurn(turnId: string) {
+export function submitItemDecision(turnId: string, itemId: string, decision: ItemDecision, signal: AbortSignal) {
+  return requestJson<{ decision_accepted: boolean }>(
+    `/turns/${encodeURIComponent(turnId)}/reviews/${encodeURIComponent(itemId)}/decision`,
+    { method: "POST", body: JSON.stringify(decision), signal },
+  );
+}
+
+export function cancelTurn(turnId: string, signal?: AbortSignal) {
   return requestJson<{ id: string; status: "cancelling" | "cancelled" }>(
     `/turns/${encodeURIComponent(turnId)}/cancel`,
-    { method: "POST" },
+    { method: "POST", signal },
   );
 }
 
@@ -275,11 +285,13 @@ function findEventBoundary(
 
 export async function responseError(response: Response): Promise<ApiError> {
   let message = `请求失败（${response.status}）`;
+  let code: string | undefined;
   try {
     const payload = (await response.json()) as ApiErrorEnvelope;
+    code = payload.error?.code;
     message = payload.error?.message || message;
   } catch {
     // Non-JSON proxy errors still receive a stable fallback message.
   }
-  return new ApiError(message, response.status);
+  return new ApiError(message, response.status, code);
 }

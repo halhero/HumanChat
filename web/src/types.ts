@@ -39,6 +39,20 @@ export interface UserInputReviewRequest {
 
 export type ReviewRequest = ToolReviewRequest | UserInputReviewRequest;
 
+export type PendingItem =
+  | { item_id: string; kind: "tool"; title: string; details: { label: string; value: string }[] }
+  | { item_id: string; kind: "user_input"; question: string };
+
+export interface ReviewSnapshot {
+  turn_id: string;
+  items: PendingItem[];
+  expired_item_id?: string;
+}
+
+export type ItemDecision =
+  | { decision: "approve" | "reject" | "decline" }
+  | { decision: "respond"; message: string };
+
 export type ToolItemDecision = { id: string; decision: "approve" | "reject" | "unavailable" };
 export type ReviewDecision = { items: ToolItemDecision[] } | {
   decision:
@@ -69,6 +83,7 @@ export type ConversationEvent =
   | { type: "turn.progress"; data: ProgressEvent }
   | { type: "message.completed"; data: CompletedMessageEvent }
   | { type: "review.required"; data: ReviewRequest & { turn_id: string } }
+  | { type: "review.updated"; data: ReviewSnapshot }
   | { type: "turn.cancelled" | "turn.completed"; data: { turn_id: string } }
   | { type: "turn.failed"; data: { turn_id: string; message: string; code?: "workspace_unavailable" } }
   | { type: "heartbeat"; data: { time: string } };

@@ -712,6 +712,36 @@ input:focus-visible {
   gap: 8px;
 }
 
+.review-navigation, .review-navigation nav, .review-navigation button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.review-navigation {
+  margin-top: 14px;
+  justify-content: space-between;
+  color: #48534d;
+  font-size: 14px;
+}
+
+.review-navigation button {
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border: 1px solid #d6dbd7;
+  border-radius: 6px;
+  background: #fff;
+}
+
+.review-navigation button:enabled:hover { background: #f1f3f1; }
+.review-fields { display: grid; gap: 12px; margin: 14px 0 20px; }
+.review-fields dt { font-size: 13px; color: #596760; }
+.review-fields dd { margin: 4px 0 0; white-space: pre-wrap; }
+.review-fields dd, .review-error, .review-dialog__heading { overflow-wrap: anywhere; }
+.review-error { color: #a32d25; }
+.review-notice { position: fixed; bottom: 72px; left: 20px; right: 20px; text-align: center; }
+
 .review-dialog__input {
   display: grid;
   gap: 7px;

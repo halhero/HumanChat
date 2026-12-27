@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { useRunningReviews } from "./useRunningReviews";
 
 import {
   ApiError, cancelTurn, errorMessage, getSession, getSessionTurn, getTurn,
@@ -27,6 +28,7 @@ export function useConversation({
   const [workspaceUnavailable, setWorkspaceUnavailable] = useState(false);
   const [progress, setProgress] = useState<string | null>(null);
   const [currentTurnId, setCurrentTurnId] = useState<string | null>(null);
+  const runningReviews = useRunningReviews(activeSessionId);
   const [review, setReview] = useState<ReviewRequest | null>(null);
   const [skippedReview, setSkippedReview] = useState<{ session: string; items: ReviewItem[] } | null>(null);
   const streamControllerRef = useRef<AbortController | null>(null);
@@ -131,6 +133,11 @@ export function useConversation({
     [],
   );
 
+  const openTurn = (id: string) => {
+    setCurrentTurnId(id);
+    runningReviews.start(id);
+  };
+
   const handleConversationEvent = (event: ConversationEvent, unsent?: string) => {
     switch (event.type) {
       case "turn.started":
@@ -159,7 +166,11 @@ export function useConversation({
         if (data.message.role === "assistant") onReply(data);
         break;
       }
+      case "review.updated":
+        runningReviews.update(event.data);
+        break;
       case "review.required": {
+        runningReviews.close();
         setReview(event.data);
         setProgress(null);
         break;
@@ -167,6 +178,7 @@ export function useConversation({
       case "turn.failed":
       case "turn.cancelled":
       case "turn.completed":
+        runningReviews.close();
         if (event.type === "turn.failed") {
           if (event.data.code === "workspace_unavailable") {
             setWorkspaceUnavailable(true);
@@ -203,6 +215,7 @@ export function useConversation({
     } finally {
       if (streamControllerRef.current === controller) {
         streamControllerRef.current = null;
+        runningReviews.close();
       }
       // Reconcile optimistic messages and stable ids with the committed checkpoint.
       try {
@@ -237,7 +250,7 @@ export function useConversation({
         message,
         (turnId) => {
           opened = true;
-          setCurrentTurnId(turnId);
+          openTurn(turnId);
         },
         event => handleConversationEvent(event, text),
         signal,
@@ -256,11 +269,27 @@ export function useConversation({
     if (!currentTurnId) {
       return;
     }
+    const stream = streamControllerRef.current;
+    runningReviews.pause(currentTurnId);
     setProgress("正在停止");
     try {
-      await cancelTurn(currentTurnId);
+      await cancelTurn(currentTurnId, AbortSignal.timeout(15000));
+      if (streamControllerRef.current === stream) runningReviews.close();
     } catch (reason) {
+      if (streamControllerRef.current !== stream) return;
       setError(errorMessage(reason));
+      try {
+        const turn = await getTurn(currentTurnId, stream?.signal);
+        if (streamControllerRef.current !== stream) return;
+        if (turn.status === "running") {
+          runningReviews.restore(currentTurnId);
+          setProgress(progress);
+        } else {
+          runningReviews.close();
+        }
+      } catch (queryError) {
+        if (streamControllerRef.current === stream) setError(errorMessage(queryError));
+      }
     }
   };
 
@@ -274,7 +303,7 @@ export function useConversation({
       resumeTurn(
         turnId,
         decision,
-        setCurrentTurnId,
+        openTurn,
         handleConversationEvent,
         signal,
       ),
@@ -284,7 +313,7 @@ export function useConversation({
 
   return {
     messages, review, skippedReview, currentTurnId, progress, busy, locked, loadingHistory,
-    workspaceUnavailable,
+    workspaceUnavailable, runningReviews,
     sessionReady: !!activeSessionId && readySession === activeSessionId,
     submit, cancel, submitReview,
   };
