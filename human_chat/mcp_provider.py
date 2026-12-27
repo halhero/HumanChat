@@ -23,7 +23,6 @@ from langchain_core.tools import InjectedToolArg
 from human_chat.logging_config import get_logger
 from human_chat.mcp_config import (
     McpConfigError,
-    McpPolicyConfig,
     McpServerConfig,
     resolve_mcp_connection,
 )
@@ -283,7 +282,8 @@ class McpToolProvider:
                 RegisteredTool(
                     tool=tool,
                     source=f"mcp:{server_name}",
-                    policy=self._resolve_policy(server, original_name, tool),
+                    # Neither a service override nor readOnlyHint authorizes an MCP call.
+                    policy=ToolPolicy(requires_confirmation=True),
                 )
             )
         return registrations
@@ -374,54 +374,6 @@ class McpToolProvider:
                 f"MCP Server '{server_name}' 的配置引用了不存在的工具：{names}"
             )
 
-    @staticmethod
-    def _resolve_policy(
-        server: McpServerConfig,
-        original_name: str,
-        tool,
-    ) -> ToolPolicy:
-        """把多层安全信息折叠成注册表使用的最终策略。
-
-        优先级从高到低为：单工具覆盖、Server 默认策略、MCP 工具只读注解、系统
-        保守默认值。未知工具默认视为可写，并由此默认要求人工确认。
-        """
-
-        annotation_read_only = _read_only_hint(tool)
-        default = server.default_policy
-        override = server.tool_policies.get(original_name, McpPolicyConfig())
-
-        read_only = _first_defined(
-            override.read_only,
-            default.read_only,
-            annotation_read_only,
-            False,
-        )
-        requires_confirmation = _first_defined(
-            override.requires_confirmation,
-            default.requires_confirmation,
-            not read_only,
-        )
-        return ToolPolicy(
-            read_only=read_only,
-            requires_confirmation=requires_confirmation,
-        )
-
-
-def _read_only_hint(tool) -> bool | None:
-    """兼容读取 MCP 生态中常见的两种只读注解键名。"""
-
-    metadata = getattr(tool, "metadata", None) or {}
-    for key in ("readOnlyHint", "read_only_hint"):
-        value = metadata.get(key)
-        if isinstance(value, bool):
-            return value
-    return None
-
-
-def _first_defined(*values):
-    """返回第一个非 None 值，用于实现策略的显式优先级。"""
-
-    return next(value for value in values if value is not None)
 
 
 def _load_mcp_client_class():

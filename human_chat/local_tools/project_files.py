@@ -9,7 +9,7 @@ from human_chat.logging_config import get_logger
 
 
 logger = get_logger(__name__)
-_PROJECT_READ_POLICY = {"read_only": True, "requires_confirmation": False}
+_PROJECT_READ_POLICY = {"requires_confirmation": False}
 
 
 @tool("list_project_files")

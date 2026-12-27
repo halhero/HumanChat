@@ -373,9 +373,8 @@ default; optional MCP tools use the same registration and safety policy model.
 
 To add a bundled tool, declare a top-level function in a module under
 `human_chat/local_tools/` with LangChain's `@tool` or `@tool("public_name")`.
-The optional `metadata["humanchat_policy"]` accepts two boolean overrides:
-`read_only` (default false) and `requires_confirmation` (default true).
-Read-only does not imply approval is waived. No registry list or package
+The optional `metadata["humanchat_policy"]` accepts the boolean
+`requires_confirmation` (default true). No registry list or package
 import needs editing. The current graph executes local tools synchronously.
 
 Enable MCP after copying the example configuration:
@@ -391,8 +390,10 @@ HUMANCHAT_MCP_CONFIG_PATH="config/mcp_servers.json"
 
 Local tools are ready first. Enabled MCP servers publish into the same running registry
 as each finishes; a failed connection is retried once after ten seconds. Tool names are prefixed with the server
-name, sensitive arguments are redacted for review, and tools marked as potentially writable
-must be explicitly approved before LangGraph executes them.
+name and sensitive argument keys are redacted for review. Every MCP business call
+requires approval, even with `readOnlyHint` or `requires_confirmation: false`.
+Remove the obsolete `read_only` key from both `default_policy` and `tool_policies`
+before enabling MCP. The entire configuration is validated, including disabled servers.
 
 ## Current Migration State
 

@@ -27,7 +27,7 @@ def test_http_tool_review_restart_preserves_tool_only_contract(monkeypatch, tmp_
         calls.append(value)
         return "done"
 
-    registry = ToolRegistry([RegisteredTool(protected_action, "isolated", ToolPolicy(read_only=True, requires_confirmation=True))])
+    registry = ToolRegistry([RegisteredTool(protected_action, "isolated", ToolPolicy())])
     monkeypatch.setattr(application_module, "open_tool_registry", lambda settings: nullcontext(registry))
     stub_embeddings(monkeypatch)
     model = FakeChatModel([discover("执行验证操作"), AIMessage(content="", tool_calls=[{"name": "protected_action", "args": {"value": "synthetic"},

@@ -17,7 +17,6 @@ _INTERNAL_TOOLS = {
 
 @dataclass(frozen=True)
 class ToolPolicy:
-    read_only: bool = False
     requires_confirmation: bool = True
 
 

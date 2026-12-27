@@ -52,7 +52,7 @@ def _local_policy(tool: BaseTool) -> ToolPolicy:
     if not isinstance(fields, Mapping):
         raise ValueError("humanchat_policy must be a mapping")
     for key, value in fields.items():
-        if key not in {"read_only", "requires_confirmation"}:
+        if key != "requires_confirmation":
             raise ValueError(f"unknown humanchat_policy field {key!r}")
         if not isinstance(value, bool):
             raise ValueError(f"humanchat_policy.{key} must be a boolean")

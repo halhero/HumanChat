@@ -72,7 +72,6 @@ def create_pending_review(payload: Any) -> PendingReview:
                 id=f"{payload['interrupt_id']}:{index}",
                 name=action["name"],
                 source=source if isinstance(source, str) and source.strip() else None,
-                read_only=bool(action.get("read_only")),
                 details=redact_tool_arguments(action["args"]),
             ))
         return ToolReview(tuple(items))
@@ -123,7 +122,8 @@ def relay_graph_events(
 def public_tool_item(item: PendingToolCall, availability: str | None = None) -> dict:
     data = {
         "id": item.id, "title": item.name,
-        "description": "只读外部操作" if item.read_only else "可能修改外部状态",
+        "description": ("实际行为由第三方工具决定。" if item.source and item.source.startswith("mcp:")
+                        else "请确认本次工具调用及其参数。"),
         "details": item.details,
     }
     if item.source is None:

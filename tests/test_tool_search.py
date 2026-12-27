@@ -5,7 +5,7 @@ from human_chat.tool_search import ToolSearch
 
 
 def registry(*names):
-    return ToolRegistry([RegisteredTool(SimpleNamespace(name=n, description=n), "test", ToolPolicy(True, False)) for n in names])
+    return ToolRegistry([RegisteredTool(SimpleNamespace(name=n, description=n), "test", ToolPolicy(requires_confirmation=False)) for n in names])
 
 
 def test_partial_index_repair_keeps_row_identity_and_raw_cutoff():

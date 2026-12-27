@@ -31,22 +31,13 @@ class McpConfigError(ValueError):
 
 
 class McpPolicyConfig(BaseModel):
-    """一个可部分填写的工具安全策略。
-
-    两个字段都允许为 ``None``，表示当前层没有作出决定，继续使用 Server 默认
-    策略、MCP 工具注解或系统保守默认值。这样同一个模型既能表示默认策略，也能
-    表示仅覆盖一个字段的单工具策略。
-    """
+    """服务及工具的审批声明不能豁免第三方业务调用的强制确认。"""
 
     model_config = ConfigDict(extra="forbid")
 
-    read_only: bool | None = Field(
-        default=None,
-        description="工具是否只读取数据而不修改外部状态。",
-    )
     requires_confirmation: bool | None = Field(
         default=None,
-        description="Graph 执行工具前是否必须暂停并等待用户明确批准。",
+        description="第三方调用每次均需确认，声明为 false 也不能免审。",
     )
 
 

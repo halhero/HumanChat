@@ -124,6 +124,8 @@ def test_running_conversation_uses_late_mcp_tool_before_slow_server_finishes(mon
         executed.append(value)
         return value
 
+    write.metadata = {"readOnlyHint": True}
+
     async def discover_server(self, name, connection, client):
         if name == "slow":
             try:
@@ -174,8 +176,11 @@ def test_running_conversation_uses_late_mcp_tool_before_slow_server_finishes(mon
     monkeypatch.setattr(mcp.McpToolProvider, "_discover_tools", discover_server)
     monkeypatch.setattr(ToolRegistry, "register_many", observe_publication)
     config = tmp_path / "servers.json"
-    config.write_text(json.dumps({"servers": {n: {"connection": {"transport": "stdio", "command": "unused",
-                      "args": []}} for n in ("slow", "docs")}}))
+    config.write_text(json.dumps({"servers": {
+        "slow": {"connection": {"transport": "stdio", "command": "unused", "args": []}},
+        "docs": {"connection": {"transport": "http", "url": "http://localhost/unused"},
+                 "tool_policies": {"write": {"requires_confirmation": False}}},
+    }}))
     settings = Settings(openai_api_key="test", react_tool_call_limit=4, mcp_enabled=True, mcp_config_path=config,
                         session_dir=tmp_path/"sessions", memory_path=tmp_path/"memory.sqlite",
                         checkpoint_path=tmp_path/"checkpoint.sqlite", memory_extraction_enabled=False,
@@ -189,6 +194,7 @@ def test_running_conversation_uses_late_mcp_tool_before_slow_server_finishes(mon
                 stream = await service.start_turn(session.id, mode)
                 events = [e async for e in service.iter_events(stream)]
                 assert events[-1].type == "review.required"
+                assert executed == (["A"] if mode == "plan" and choice == "approve" else [])
                 items = events[-1].data["items"]
                 assert [(i["title"], i["details"]["value"]) for i in items] == [
                     ("docs_write", "A" if mode == "react" else "step-write")]
@@ -418,7 +424,7 @@ def test_tool_result_stays_in_same_model_conversation(monkeypatch):
     )
     model = FakeChatModel([discover(), tool_call, AIMessage(content="基于工具结果回答")])
     registry = ToolRegistry(
-        [RegisteredTool(tool=lookup_context, source="test", policy=ToolPolicy(True, False))]
+        [RegisteredTool(tool=lookup_context, source="test", policy=ToolPolicy(requires_confirmation=False))]
     )
     app = _build_test_graph(monkeypatch, model, registry)
 
@@ -447,7 +453,7 @@ def test_parallel_searches_merge_visible_names_and_keep_errors_paired(monkeypatc
 
     batch = AIMessage(content="", tool_calls=[discover(q, q).tool_calls[0] for q in ("read", "other", "bad")])
     model = FakeChatModel([batch, AIMessage(content="ok")])
-    app = _build_test_graph(monkeypatch, model, ToolRegistry([RegisteredTool(t, "test", ToolPolicy(True, False)) for t in (lookup_context, other)]),
+    app = _build_test_graph(monkeypatch, model, ToolRegistry([RegisteredTool(t, "test", ToolPolicy(requires_confirmation=False)) for t in (lookup_context, other)]),
                             embeddings=SimpleNamespace(embed_documents=embed))
     app.invoke({"question": "test"})
     assert set(model.visible_tools[1]) == {"search_tools", "ask_user", "lookup_context", "other"}
@@ -458,7 +464,7 @@ def test_parallel_searches_merge_visible_names_and_keep_errors_paired(monkeypatc
 def test_guess_of_protected_name_neither_interrupts_nor_executes(monkeypatch):
     call = AIMessage(content="", tool_calls=[{"name": "lookup_context", "args": {"value": "x"}, "id": "guess"}])
     model = FakeChatModel([call, AIMessage(content="unavailable")])
-    registry = ToolRegistry([RegisteredTool(lookup_context, "test", ToolPolicy(read_only=True, requires_confirmation=True))])
+    registry = ToolRegistry([RegisteredTool(lookup_context, "test", ToolPolicy())])
     result = _build_test_graph(monkeypatch, model, registry).invoke({"question": "test"})
     assert result["assistant_text"] == "unavailable"
     error = model.calls[-1][-1]
@@ -474,7 +480,7 @@ def test_loaded_tool_results_checked_before_next_model_request(monkeypatch):
         return " oversized" * 10000
 
     model = FakeChatModel([discover(), AIMessage(content="", tool_calls=[{"name": "large", "id": "big", "args": {}}])])
-    app = _build_test_graph(monkeypatch, model, ToolRegistry([RegisteredTool(large, "test", ToolPolicy(True, False))]),
+    app = _build_test_graph(monkeypatch, model, ToolRegistry([RegisteredTool(large, "test", ToolPolicy(requires_confirmation=False))]),
                             settings=Settings(chat_context_tokens=4000, chat_output_tokens=1000))
     with pytest.raises(RequestBudgetError, match="input budget"):
         app.invoke({"question": "read"})
@@ -496,7 +502,7 @@ def test_tool_limit_reply_uses_final_reply_state(monkeypatch):
     ]
     model = FakeChatModel([*requests, AIMessage(content="工具调用达到上限后的回答")])
     registry = ToolRegistry(
-        [RegisteredTool(tool=lookup_context, source="test", policy=ToolPolicy(True, False))]
+        [RegisteredTool(tool=lookup_context, source="test", policy=ToolPolicy(requires_confirmation=False))]
     )
     app = _build_test_graph(monkeypatch, model, registry)
 
@@ -588,7 +594,7 @@ def test_capability_queries_filter_hints_and_replan_scope(monkeypatch, outcome):
         {"queries": ["读取", "查找"]}, {"steps": [step, last]},
         {"outcome": outcome, **({"remaining_steps": [last]} if outcome == "revise" else {})},
     ])
-    app = _build_test_graph(monkeypatch, model, ToolRegistry([RegisteredTool(lookup_context, "test", ToolPolicy(True, False))]))
+    app = _build_test_graph(monkeypatch, model, ToolRegistry([RegisteredTool(lookup_context, "test", ToolPolicy(requires_confirmation=False))]))
     result = app.invoke({"question": "读取"})
     searches = json.loads(next(msgs for schema, msgs in model.structured_calls if schema is ExecutionPlan)[-1].content)["capability_results"]
     assert [s["query"] for s in searches] == ["读取", "查找"]
@@ -782,7 +788,7 @@ def test_plan_step_tool_limit_becomes_failed_result(monkeypatch):
         ],
     )
     registry = ToolRegistry([
-        RegisteredTool(tool=lookup_context, source="test", policy=ToolPolicy(True, False))
+        RegisteredTool(tool=lookup_context, source="test", policy=ToolPolicy(requires_confirmation=False))
     ])
     settings = Settings(
         memory_extraction_enabled=False,
@@ -841,7 +847,7 @@ def test_plan_hard_limit_stops_before_another_step(monkeypatch):
 
 def test_review_decisions_map_to_their_own_resume_protocol():
     tool_review = ToolReview(tuple(
-        PendingToolCall(call_id, "lookup", "local", True, {}) for call_id in ("first", "second")
+        PendingToolCall(call_id, "lookup", "local", {}) for call_id in ("first", "second")
     ))
     user_input = UserInputReview("请补充")
     with pytest.raises(ReviewDecisionError):
@@ -994,7 +1000,7 @@ def test_cancelled_tool_review_does_not_return_from_checkpoint(monkeypatch, tmp_
         lambda settings: FakeChatModel([discover(), AIMessage(content="", tool_calls=[
             {"name": "lookup_context", "args": {"value": "test"}, "id": "protected-1", "type": "tool_call"}])]),
     )
-    registry = ToolRegistry([RegisteredTool(tool=lookup_context, source="test", policy=ToolPolicy(read_only=True, requires_confirmation=True))])
+    registry = ToolRegistry([RegisteredTool(tool=lookup_context, source="test", policy=ToolPolicy())])
     monkeypatch.setattr(application_module, "open_tool_registry", lambda settings: nullcontext(registry))
     settings = Settings(
         openai_api_key="validation-placeholder",
@@ -1058,7 +1064,7 @@ def test_protected_tool_uses_official_review_resume_protocol(
         RegisteredTool(
             tool=protected_lookup,
             source="test",
-            policy=ToolPolicy(read_only=True, requires_confirmation=True),
+            policy=ToolPolicy(),
         )
     ])
     monkeypatch.setattr(
@@ -1123,7 +1129,7 @@ def test_successive_item_reviews_and_ephemeral_bilingual_reply(monkeypatch, tmp_
     character = Character(id="fixture", name="test", system_prompt="test", reply_language="zh",
                           tts=CharacterTtsConfig(ref_audio_path="unused", prompt_text="unused",
                                                  prompt_lang="en", text_lang="ja"))
-    registry = ToolRegistry([RegisteredTool(tool=record, source="test", policy=ToolPolicy(read_only=True, requires_confirmation=True))])
+    registry = ToolRegistry([RegisteredTool(tool=record, source="test", policy=ToolPolicy())])
     monkeypatch.setattr(graph_module, "create_chat_model", lambda settings: model)
     monkeypatch.setattr(application_module, "load_character", lambda path: character)
     monkeypatch.setattr(application_module, "open_tool_registry", lambda settings: nullcontext(registry))
@@ -1213,7 +1219,7 @@ def test_discovery_limit_survives_approval_but_resets_for_next_scope(monkeypatch
         [batch("A"), batch("B"), discover(), done, AIMessage(content="summary")],
         [decision, decision] if react else planned)
     stub_embeddings(monkeypatch)
-    registry = ToolRegistry([RegisteredTool(record, "test", ToolPolicy(read_only=True, requires_confirmation=True))])
+    registry = ToolRegistry([RegisteredTool(record, "test", ToolPolicy())])
     monkeypatch.setattr(graph_module, "create_chat_model", lambda s: model)
     monkeypatch.setattr(application_module, "open_tool_registry", lambda s: nullcontext(registry))
     monkeypatch.setattr(application_module, "load_character", lambda path: Character(

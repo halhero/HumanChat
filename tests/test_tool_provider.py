@@ -1,7 +1,9 @@
 import asyncio
+import json
 import sys
 import threading
 from importlib import import_module
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -10,7 +12,7 @@ from langchain_core.tools import tool
 import human_chat.mcp_provider as mcp
 import human_chat.local_tool_discovery as local_provider
 from human_chat.local_tool_discovery import discover_local_tools
-from human_chat.mcp_config import McpConfig, McpServerConfig
+from human_chat.mcp_config import McpConfig, McpConfigError, McpServerConfig, load_mcp_config
 from human_chat.mcp_provider import McpAsyncBridge
 from human_chat.tool_registry import (
     ToolPolicy,
@@ -26,18 +28,19 @@ def demo_tool(value: str) -> str:
     return value
 
 
-def test_local_tools_are_registered_with_their_original_read_only_policy():
+def test_bundled_project_tools_still_waive_confirmation():
     registry = ToolRegistry(discover_local_tools())
     assert {t.name for t in registry.registrations()} == {
         "list_project_files", "read_project_file", "search_project_text"}
-    assert all(t.policy.read_only and not t.policy.requires_confirmation for t in registry.registrations())
+    assert all(not t.policy.requires_confirmation for t in registry.registrations())
 
 
 def test_local_policy_omissions_and_invalid_declarations(tmp_path, monkeypatch, caplog):
     metadata = {
         "absent": None, "unrelated": {"label": "example"}, "empty": {"humanchat_policy": {}},
-        "readonly": {"humanchat_policy": {"read_only": True}},
-        "typo": {"humanchat_policy": {"read_only": True, "requires_confirmation": False, "typpo": True}},
+        "protected": {"humanchat_policy": {"requires_confirmation": True}},
+        "removed": {"humanchat_policy": {"read_only": True}},
+        "typo": {"humanchat_policy": {"requires_confirmation": False, "typpo": True}},
         "bad_bool": {"humanchat_policy": {"requires_confirmation": "false"}},
         "bad_map": {"humanchat_policy": None},
     }
@@ -54,10 +57,11 @@ def test_local_policy_omissions_and_invalid_declarations(tmp_path, monkeypatch, 
     monkeypatch.setattr(local_provider, "local_tools", import_module("policy_fixture"))
     registry = ToolRegistry(discover_local_tools())
     assert {t.name: t.policy for t in registry.registrations()} == {
-        "absent": ToolPolicy(False, True), "unrelated": ToolPolicy(False, True),
-        "empty": ToolPolicy(False, True), "readonly": ToolPolicy(True, True)}
-    assert RegisteredTool(demo_tool, "test").policy == ToolPolicy(False, True)
+        "absent": ToolPolicy(), "unrelated": ToolPolicy(),
+        "empty": ToolPolicy(), "protected": ToolPolicy()}
+    assert RegisteredTool(demo_tool, "test").policy.requires_confirmation
     for name, reason in [("typo", "unknown humanchat_policy field 'typpo'"),
+                         ("removed", "unknown humanchat_policy field 'read_only'"),
                          ("bad_bool", "requires_confirmation must be a boolean"),
                          ("bad_map", "humanchat_policy must be a mapping")]:
         assert any(name in message and reason in message for message in caplog.messages)
@@ -69,18 +73,18 @@ def test_local_policy_omissions_and_invalid_declarations(tmp_path, monkeypatch, 
     from tests.model_fakes import FakeChatModel, discover, stub_embeddings
     from tests.application_settings import isolated_settings
 
-    model = FakeChatModel([discover("readonly"), AIMessage(content="", tool_calls=[
-        {"id": "read", "name": "readonly", "args": {}}]), AIMessage(content="stopped")])
+    model = FakeChatModel([discover("protected"), AIMessage(content="", tool_calls=[
+        {"id": "read", "name": "protected", "args": {}}]), AIMessage(content="stopped")])
     stub_embeddings(monkeypatch)
     monkeypatch.setattr(graph, "create_chat_model", lambda settings: model)
     # Use just this registered entry so retrieval's top-three cap is irrelevant.
     from contextlib import nullcontext
     monkeypatch.setattr(application, "open_tool_registry",
-                        lambda settings: nullcontext(ToolRegistry([registry.get_registration("readonly")])))
+                        lambda settings: nullcontext(ToolRegistry([registry.get_registration("protected")])))
     with application.open_human_chat_application(isolated_settings(tmp_path)) as app:
         session = app.create_session()
-        list(app.stream_turn(session.id, "readonly", control=RunControl()))
-        assert app.get_pending_review(session)["action_requests"][0]["name"] == "readonly"
+        list(app.stream_turn(session.id, "protected", control=RunControl()))
+        assert app.get_pending_review(session)["action_requests"][0]["name"] == "protected"
         list(app.resume_turn(session.id, {"decisions": [{"type": "reject", "message": "rejected"}]},
                              control=RunControl()))
         assert any(isinstance(msg, ToolMessage) and msg.tool_call_id == "read" and "rejected" in msg.content
@@ -112,7 +116,7 @@ def test_duplicate_remote_address_drops_whole_group(tmp_path, caplog):
 
 
 def test_registry_keeps_first_duplicate_without_discarding_other_tools():
-    registration = RegisteredTool(tool=demo_tool, source="test", policy=ToolPolicy(True, False))
+    registration = RegisteredTool(tool=demo_tool, source="test", policy=ToolPolicy(requires_confirmation=False))
 
     registry = ToolRegistry([registration])
     other = RegisteredTool(demo_tool.model_copy(update={"name": "other"}), "other", registration.policy)
@@ -137,13 +141,13 @@ def test_discover_only_native_declarations_and_skip_missing_dependency(tmp_path,
         "@expose\nasync def async_only():\n    '''Async only.'''\n    return 3\n"
         "@expose('ask_user')\ndef forbidden():\n    '''Reserved.'''\n"
         "for t in (search_tools, async_only, forbidden):\n"
-        "    t.metadata = {'humanchat_policy': {'read_only': False, 'requires_confirmation': True}}\n",
+        "    t.metadata = {'humanchat_policy': {'requires_confirmation': True}}\n",
         encoding="utf-8")
     monkeypatch.syspath_prepend(str(tmp_path))
     monkeypatch.setattr(local_provider, "local_tools", import_module("preset_fixture"))
     registry = ToolRegistry(discover_local_tools())
     assert [e.name for e in registry.registrations()] == ["renamed", "async_only"]
-    assert registry.get_registration("renamed").policy == ToolPolicy(False, True)
+    assert registry.get_registration("renamed").policy == ToolPolicy()
     assert registry.get_tool("renamed").invoke({}) == 2
     assert asyncio.run(registry.get_tool("async_only").ainvoke({})) == 3
     with pytest.raises(NotImplementedError):
@@ -247,6 +251,24 @@ def test_registry_exit_waits_for_discovery_cleanup_and_cancels_retry_and_queue(m
     assert registry.registrations() == initial
 
 
+@pytest.mark.parametrize("scope", ["default_policy", "tool_policies"])
+def test_removed_policy_is_invalid_even_on_disabled_service(tmp_path, scope):
+    from human_chat.config import Settings
+    from human_chat.tool_resources import open_tool_registry
+
+    example = Path(__file__).parents[1] / "config" / "mcp_servers.example.json"
+    config = load_mcp_config(example).model_dump(mode="json")
+    server = config["servers"]["langchain_docs"]
+    assert not server["enabled"]
+    old = {"read_only": False}
+    server[scope] = old if scope == "default_policy" else {"search": old}
+    path = tmp_path / "mcp.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    with pytest.raises(McpConfigError, match="read_only"):
+        with open_tool_registry(Settings(mcp_enabled=True, mcp_config_path=path)):
+            pytest.fail("MCP startup accepted a removed policy field")
+
+
 def test_local_stdio_mcp_adapter_discovers_and_invokes_real_proxy(tmp_path):
     server_code = (
         "from mcp.server.fastmcp import FastMCP\n"
@@ -256,14 +278,15 @@ def test_local_stdio_mcp_adapter_discovers_and_invokes_real_proxy(tmp_path):
         "def echo(value: str) -> str:\n    '''Return the supplied text.'''\n    return value\n"
         "server.run(transport='stdio')\n")
     server = McpServerConfig(connection={"transport": "stdio", "command": sys.executable,
-                                         "args": ["-c", server_code]})
+                                         "args": ["-c", server_code]},
+                             default_policy={"requires_confirmation": False})
     registry = ToolRegistry()
     bridge = McpAsyncBridge()
     try:
         provider = mcp.McpToolProvider(tmp_path, bridge, concurrency=1, environment={})
         bridge.submit(provider.publish(registry, {"fixture": server})).result(timeout=30)
         entry = registry.get_registration("fixture_echo")
-        assert entry.policy == ToolPolicy(True, False)
+        assert entry.policy.requires_confirmation
         result = entry.tool.invoke({"name": entry.name, "type": "tool_call", "id": "stdio",
                                     "args": {"value": "transport-verified"}})
         assert result.status == "success" and "transport-verified" in str(result.content)

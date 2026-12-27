@@ -93,7 +93,6 @@ class PendingToolCall:
     id: str
     name: str
     source: str | None
-    read_only: bool
     details: dict[str, Any]
 
 

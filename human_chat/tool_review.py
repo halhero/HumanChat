@@ -62,7 +62,7 @@ class _BoundToolReview(HumanInTheLoopMiddleware):
         action, review = super()._create_action_and_config(tool_call, config, state, runtime)
         binding = state.get("call_bindings", {}).get(tool_call["id"])
         if binding is not None:
-            action.update(source=binding["source"], read_only=binding["read_only"])
+            action["source"] = binding["source"]
         return action, review
 
 
