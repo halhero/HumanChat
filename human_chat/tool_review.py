@@ -50,6 +50,14 @@ def ask_user(question: str) -> str:
 
 
 class _BoundToolReview(HumanInTheLoopMiddleware):
+    def _process_decision(self, decision, tool_call, config):
+        call, message = super()._process_decision(decision, tool_call, config)
+        # HumanChat also uses reject for unavailable tools. The framework's
+        # "User rejected" prefix would attribute that outcome to the user.
+        if decision["type"] == "reject" and decision.get("message"):
+            message = message.model_copy(update={"content": decision["message"]})
+        return call, message
+
     def _create_action_and_config(self, tool_call, config, state, runtime):
         action, review = super()._create_action_and_config(tool_call, config, state, runtime)
         binding = state.get("call_bindings", {}).get(tool_call["id"])
