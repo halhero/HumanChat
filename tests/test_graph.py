@@ -1100,9 +1100,11 @@ def test_missing_workspace_prevents_new_input_and_discards_paused_work(monkeypat
                 patch.setattr(app._graph, "stream", lambda *a, **kw: pytest.fail("started graph"))
                 patch.setattr(app._memory_worker, "register_input", lambda *_: pytest.fail("registered input"))
                 patch.setattr(app._memory_worker, "discard_input", lambda *_: pytest.fail("discarded prior input"))
-                failed = await send(a, "unsent")
-                assert failed[-1].type == "turn.failed" and str(directory) in failed[-1].data["message"]
-                assert set(failed[-1].data) == {"turn_id", "message"}
+                for text in ("unsent", "manual second attempt"):
+                    failed = await send(a, text)
+                    assert failed[-1].type == "turn.failed" and str(directory) in failed[-1].data["message"]
+                    assert set(failed[-1].data) == {"turn_id", "message"}
+                    assert not directory.exists()
             assert not directory.exists() and not app._memory_worker.jobs.pending_sources()
             assert (await send(b, "independent"))[-1].type == "turn.completed"
             moved.rename(directory)
@@ -1124,6 +1126,7 @@ def test_missing_workspace_prevents_new_input_and_discards_paused_work(monkeypat
         with open_human_chat_application(settings, character=character) as app:
             service = ConversationService(app)
             assert await service.get_session_turn(a.id) is None
+            assert app.get_session_with_messages(a.id)[1] == history and not calls
             assert (await send(a, "manual retry"))[-1].type == "turn.completed"
             assert not calls
 
