@@ -278,9 +278,8 @@ def test_application_file_calls_block_active_and_default_env(executor, tmp_path,
     from human_chat.conversation import ConversationService
     from human_chat.session_workspace import workspace_path
     from tests.application_settings import isolated_settings
-    from tests.model_fakes import FakeChatModel, stub_embeddings
+    from tests.model_fakes import FakeChatModel
 
-    stub_embeddings(monkeypatch)
     settings = isolated_settings(tmp_path)
     settings.react_tool_call_limit = 5
     settings._dotenv_path = tmp_path / "active.env"

@@ -1,4 +1,4 @@
-"""Live business tool registrations, policies and source availability."""
+"""Live tool registrations and approval policies."""
 
 from dataclasses import dataclass
 from threading import Lock
@@ -40,7 +40,6 @@ class RegisteredTool:
 class ToolRegistry:
     def __init__(self, registrations=()):
         self._lock = Lock()
-        self._registrations: list[RegisteredTool] = []
         self._by_name: dict[str, RegisteredTool] = {}
         self.register_many(registrations)
 
@@ -69,7 +68,6 @@ class ToolRegistry:
                     duplicates.append((entry, self._by_name[name]))
                 else:
                     self._by_name[name] = entry
-                    self._registrations.append(entry)
         for entry, winner in duplicates:
             logger.warning("Skipping tool %r from %s (original %r): already registered by %s (original %r)",
                            entry.name, entry.source, entry.original_name or entry.name,
@@ -77,18 +75,12 @@ class ToolRegistry:
         return len(valid) - len(duplicates)
 
     def registrations(self) -> tuple[RegisteredTool, ...]:
-        return self.registrations_since(0)
-
-    def registrations_since(self, position: int) -> tuple[RegisteredTool, ...]:
         with self._lock:
-            return tuple(self._registrations[position:])
+            return tuple(self._by_name.values())
 
     def __contains__(self, name: str) -> bool:
         with self._lock:
             return name in self._by_name
-
-    def get_tool(self, name: str) -> Any:
-        return self.get_registration(name).tool
 
     def get_registration(self, name: str) -> RegisteredTool:
         try:

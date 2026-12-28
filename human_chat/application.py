@@ -26,7 +26,6 @@ from human_chat.session_repository import JsonSessionRepository, SessionReposito
 from human_chat.session_workspace import create_workspace, discard_empty_workspace, require_workspace
 from human_chat.tool_registry import ToolRegistry
 from human_chat.tool_resources import open_tool_registry
-from human_chat.tool_search import ToolSearch
 from human_chat.voice import (
     SpeechRecognitionError,
     SpeechSynthesisError,
@@ -375,10 +374,10 @@ def open_human_chat_application(
     repository = session_repository or JsonSessionRepository(settings.session_dir)
     if character is None:
         character = load_character(settings.character_path)
-    embeddings = create_embeddings(settings)
+    embeddings = create_embeddings(settings) if settings.memory_semantic_enabled else None
     with (
         open_checkpointer(settings) as checkpoint,
-        open_memory_resource(settings, embeddings=embeddings if settings.memory_semantic_enabled else None) as memory,
+        open_memory_resource(settings, embeddings=embeddings) as memory,
         open_tool_registry(settings) as tool_registry,
         open_voice_resource(settings, character) as voice,
     ):
@@ -388,7 +387,6 @@ def open_human_chat_application(
             checkpointer=checkpoint.saver,
             memory_service=memory.service,
             memory_retriever=memory.retriever,
-            tool_search=ToolSearch(tool_registry, embeddings),
             tool_registry=tool_registry,
             character=character,
             context_builder=MemoryContextBuilder(memory.retriever, memory_llm, settings),

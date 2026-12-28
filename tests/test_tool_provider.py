@@ -18,7 +18,6 @@ from human_chat.tool_registry import (
     RegisteredTool,
     ToolRegistry,
 )
-from human_chat.tool_search import ToolSearch
 
 
 @tool("demo_tool")
@@ -44,14 +43,12 @@ def test_production_registry_only_publishes_ready_builtins(monkeypatch, availabl
         assert RegisteredTool(demo_tool, "test").policy.requires_confirmation
 
 
-def test_internal_names_do_not_reach_registry_or_search(caplog):
+def test_registry_reserves_only_current_internal_names(caplog):
     registry = ToolRegistry()
     names = ["ask_user", "StepResultSubmission", "search_tools", "docs_search_tools"]
     assert registry.register_many([RegisteredTool(demo_tool.model_copy(update={"name": n}), "test")
                                    for n in names]) == 2
-    search = ToolSearch(registry, SimpleNamespace(embed_documents=lambda texts: [[1]] * len(texts)))
     assert [t.name for t in registry.registrations()] == names[2:]
-    assert [c["name"] for c in search.search(["match"])[0].candidates] == names[2:]
     for name, purpose in zip(names, ["user input", "plan step result"]):
         assert any(name in message and purpose in message for message in caplog.messages)
 
@@ -75,13 +72,13 @@ def test_bound_builtins_wait_for_call_specific_policy_and_directory(tmp_path):
     declarations = [file_action.model_copy(update={"name": name}) for name in ("read", "write", "edit", "shell")]
     registry = ToolRegistry(bind_builtin_tools(ask, declarations, execute))
     assert len(registry.registrations()) == 5 and not calls
-    assert registry.get_tool("ask_user") is ask
+    assert registry.get_registration("ask_user").tool is ask
     assert not registry.get_registration("ask_user").policy.requires_confirmation
     for entry in registry.registrations()[1:]:
         assert entry.execution_mode == "sandbox"
         assert entry.tool.args == file_action.args
     graph = StateGraph(dict)
-    graph.add_node("tools", ToolNode([registry.get_tool("write")]))
+    graph.add_node("tools", ToolNode([registry.get_registration("write").tool]))
     graph.add_edge(START, "tools")
     compiled = graph.compile()
     for i in range(3):
@@ -164,7 +161,7 @@ def test_duplicate_remote_address_drops_whole_group(tmp_path, caplog):
     tools = [demo_tool.model_copy(update={"name": n}) for n in ("files", "files", "list")]
     registry = ToolRegistry(provider._build_registrations("archive", server, tools))
     assert [t.name for t in registry.registrations()] == ["archive_list"]
-    assert registry.get_tool("archive_list").invoke({"value": "ok"}) == "ok"
+    assert registry.get_registration("archive_list").tool.invoke({"value": "ok"}) == "ok"
     assert any(all(part in m for part in ("archive", "'files'", "archive_files", "2 times", "skipping all"))
                for m in caplog.messages)
 
@@ -176,7 +173,7 @@ def test_registry_keeps_first_duplicate_without_discarding_other_tools():
     other = RegisteredTool(demo_tool.model_copy(update={"name": "other"}), "other", registration.policy)
     assert registry.register_many([RegisteredTool(demo_tool, "later", registration.policy), other]) == 1
     assert registry.get_registration("demo_tool") is registration
-    assert registry.registrations_since(1) == (other,)
+    assert registry.registrations() == (registration, other)
 
 
 def test_mcp_bridge_creates_and_closes_loop_in_its_own_thread(monkeypatch):

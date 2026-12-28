@@ -2,7 +2,7 @@
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, field_validator
 
 
 ExecutionMode = Literal["react", "plan_execute"]
@@ -22,7 +22,6 @@ class PlanStep(BaseModel):
     instruction: str
     success_criteria: str
     review_after: bool
-    suggested_tool_names: list[str] = Field(default_factory=list)
 
     @field_validator("instruction", "success_criteria")
     @classmethod

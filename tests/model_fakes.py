@@ -1,9 +1,7 @@
-"""Shared deterministic model and tool-discovery fixtures."""
+"""Shared deterministic model fixtures."""
 
 import json
-from types import SimpleNamespace
 
-import human_chat.application as application_module
 from human_chat.agent.request_understanding import TriageDecision
 
 
@@ -49,11 +47,6 @@ class FakeChatModel:
                 raise AssertionError("unexpected structured model call")
 
         return StructuredModel()
-
-
-def stub_embeddings(monkeypatch):
-    monkeypatch.setattr(application_module, "create_embeddings",
-                        lambda settings: SimpleNamespace(embed_documents=lambda texts: [[1.0]] * len(texts)))
 
 
 class AssessmentModel:

@@ -19,7 +19,7 @@ from human_chat.conversation.models import ReviewNotPending, TurnNotFoundError
 from human_chat.sandbox import SandboxExecutor
 from human_chat.tool_registry import RegisteredTool, ToolRegistry
 from tests.application_settings import isolated_settings
-from tests.model_fakes import FakeChatModel, stub_embeddings
+from tests.model_fakes import FakeChatModel
 from tests.test_execution_calls import _call
 
 
@@ -39,7 +39,6 @@ def test_formal_executor_progresses_while_question_is_pending(monkeypatch, tmp_p
 
     monkeypatch.setattr(SandboxExecutor, "execute", execute)
     monkeypatch.setattr(SandboxExecutor, "select_powershell", lambda *_: None)
-    stub_embeddings(monkeypatch)
     calls = [
         _call("a", "read", path="source", purpose="input"),
         _call("b", "write", path="target", content="ok", purpose="output"),
@@ -116,7 +115,6 @@ def test_live_mcp_checks_identity_redaction_and_expiry(monkeypatch, tmp_path, de
         calls.append(api_key)
         return "done"
 
-    stub_embeddings(monkeypatch)
     registry = ToolRegistry([RegisteredTool(action, "mcp:original", execution_mode="mcp_remote")])
     monkeypatch.setattr(application, "open_tool_registry", lambda _: nullcontext(registry))
     model = FakeChatModel([AIMessage(content="", tool_calls=[_call("controlled", "action", api_key="fixture-secret")]),
@@ -180,7 +178,6 @@ def test_restart_discards_legacy_executor_interrupt_and_new_call_needs_approval(
             for name in ("docs_a", "docs_b")
         ]))
 
-    stub_embeddings(monkeypatch)
     monkeypatch.setattr(application, "open_tool_registry", registry)
     model = FakeChatModel([AIMessage(content="", tool_calls=[_call("fresh", "docs_b", value="fresh")]),
                            AIMessage(content="done")])
@@ -229,7 +226,6 @@ def test_restart_discards_legacy_executor_interrupt_and_new_call_needs_approval(
 
 
 def test_http_graph_interrupt_survives_restart_without_business_approval(monkeypatch, tmp_path):
-    stub_embeddings(monkeypatch)
     model = FakeChatModel([AIMessage(content="已完成")])
     monkeypatch.setattr(graph, "create_chat_model", lambda _: model)
     responses = []

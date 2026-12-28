@@ -24,7 +24,6 @@ from human_chat.memory.retrieval import MemoryRetriever
 from human_chat.memory.service import MemoryService
 from human_chat.messages import SourceMessage, message_text, new_source
 from human_chat.tool_registry import ToolRegistry
-from human_chat.tool_search import ToolSearch
 
 logger = get_logger(__name__)
 
@@ -36,7 +35,6 @@ def build_graph(
     memory_retriever: MemoryRetriever,
     context_builder,
     checkpointer=None,
-    tool_search: ToolSearch,
     tool_registry: ToolRegistry,
     character: Character,
 ):
@@ -51,7 +49,6 @@ def build_graph(
         llm=llm,
         settings=settings,
         memory_service=memory_service,
-        tool_search=tool_search,
         tool_registry=tool_registry,
         screen_instruction=screen_instruction(character),
     )
@@ -153,7 +150,7 @@ def build_graph(
         if decision.outcome == "revise":
             return Command(
                 update={
-                    "remaining_steps": [s.model_copy(update={"suggested_tool_names": []}) for s in decision.remaining_steps],
+                    "remaining_steps": decision.remaining_steps,
                     "step_used_ask_user": False,
                 },
                 goto="before_plan_step",

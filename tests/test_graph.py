@@ -5,7 +5,6 @@ from contextlib import nullcontext
 from pathlib import Path
 from threading import Barrier, Event
 from unittest.mock import Mock
-from types import SimpleNamespace
 
 import pytest
 from langchain.tools import ToolRuntime
@@ -35,13 +34,12 @@ from human_chat.memory.models import Assertion, Evidence, Mutation
 from human_chat.memory.repository import LangGraphMemoryRepository
 from human_chat.memory.retrieval import MemoryRetriever, RecallResult, RecalledMemory
 from human_chat.memory.service import LongTermMemoryService
-from human_chat.agent.plan_execute.models import ExecutionPlan, InitialPlanningResult, ReplanDecision
+from human_chat.agent.plan_execute.models import ExecutionPlan, ReplanDecision
 from human_chat.agent.request_understanding import MemoryTriageDecision, TriageDecision
 from human_chat.session_workspace import workspace_path
 from human_chat.tool_registry import RegisteredTool, ToolPolicy, ToolRegistry
-from human_chat.tool_search import ToolSearch
 from tests.application_settings import isolated_settings
-from tests.model_fakes import AssessmentModel, FakeChatModel, stub_embeddings
+from tests.model_fakes import AssessmentModel, FakeChatModel
 from tests.memory_fixtures import operation
 
 
@@ -76,7 +74,6 @@ def _build_test_graph(
     memory_retriever=None,
     settings=None,
     character=None,
-    embeddings=None,
 ):
     monkeypatch.setattr(graph_module, "create_chat_model", lambda settings: model)
     active_settings = settings or Settings(memory_extraction_enabled=False)
@@ -110,7 +107,6 @@ def _build_test_graph(
             active_settings,
         ),
         tool_registry=registry,
-        tool_search=ToolSearch(registry, embeddings or SimpleNamespace(embed_documents=lambda texts: [[1.0]] * len(texts))),
         character=character or Character(id="fixture", name="Fixture", system_prompt="Test.", reply_language="zh"),
     )
 
@@ -175,8 +171,7 @@ def test_running_conversation_uses_late_mcp_tool_before_slow_server_finishes(mon
                 assert published.wait(5)
             return super().invoke(messages, config, **kwargs)
 
-    step = {"instruction": "write", "success_criteria": "written", "review_after": True,
-            "suggested_tool_names": ["docs_write"]}
+    step = {"instruction": "write", "success_criteria": "written", "review_after": True}
     done = AIMessage(content="", tool_calls=[{"name": "StepResultSubmission", "id": "done",
                       "args": {"status": "completed", "result": "fixture"}}])
     model = Model([calls("read", "readme"),
@@ -184,10 +179,7 @@ def test_running_conversation_uses_late_mcp_tool_before_slow_server_finishes(mon
                    calls("docs_write", "step-write"), done, AIMessage(content="summary")],
                   [{"outcome": "resolved", "execution_mode": mode, "resolved_request": mode}
                    for mode in ("react", "plan_execute")] +
-                  [{"queries": ["write"]}, {"steps": [step]}, {"outcome": "finish"}])
-    embeddings = SimpleNamespace(embed_documents=lambda texts: [
-        [1, 0] if t == "write" or t.startswith("docs_write:") else [0, 1] for t in texts])
-    monkeypatch.setattr(application_module, "create_embeddings", lambda s: embeddings)
+                  [{"steps": [step]}, {"outcome": "finish"}])
     monkeypatch.setattr(graph_module, "create_chat_model", lambda s: model)
     monkeypatch.setattr(application_module, "load_character", lambda p: Character(
         id="test", name="test", system_prompt="test", reply_language="zh"))
@@ -535,7 +527,6 @@ def test_plan_execute_runs_ordered_steps_without_leaking_agent_messages(monkeypa
         "instruction": "读取配置",
         "success_criteria": "获得配置值",
         "review_after": False,
-        "suggested_tool_names": ["unverified"],
     }
     second = {
         "instruction": "整理结果",
@@ -576,7 +567,6 @@ def test_plan_execute_runs_ordered_steps_without_leaking_agent_messages(monkeypa
     assert "用 zh 撰写问题" in model.calls[0][0].content
     assert result["plan_end_reason"] == "completed"
     assert len(result["step_history"]) == 2
-    assert result["step_history"][0].step.suggested_tool_names == []
     assert result["remaining_steps"] == []
     assert [record.result.result for record in result["step_history"]] == [
         "配置为 sqlite。",
@@ -584,7 +574,7 @@ def test_plan_execute_runs_ordered_steps_without_leaking_agent_messages(monkeypa
     ]
     assert len(model.calls) == 3
     assert len(model.structured_calls) == 2
-    assert "tool_capabilities" not in json.loads(next(msgs for schema, msgs in model.structured_calls if schema is InitialPlanningResult)[-1].content)
+    assert model.structured_calls[1][0] is ExecutionPlan
     assert not any(isinstance(message, ToolMessage) for message in model.calls[1])
     assert [message.content for message in result["messages"]] == [
         "读取配置并整理",
@@ -593,23 +583,37 @@ def test_plan_execute_runs_ordered_steps_without_leaking_agent_messages(monkeypa
 
 
 @pytest.mark.parametrize("outcome", ["continue", "revise"])
-def test_capability_queries_filter_hints_and_replan_scope(monkeypatch, outcome):
-    step = {"instruction": "查看上下文", "success_criteria": "得到内容", "review_after": True,
-            "suggested_tool_names": ["invented", "lookup_context"]}
+@pytest.mark.parametrize("path", ["甲目录", "乙目录"])
+def test_planning_reads_original_target_and_live_capabilities(monkeypatch, outcome, path):
+    step = {"instruction": "查看上下文", "success_criteria": "得到内容", "review_after": True}
     last = {**step, "review_after": False}
     def done(i):
         return AIMessage(content="", tool_calls=[{"name": "StepResultSubmission", "id": i,
                          "args": {"status": "completed", "result": "得到内容"}}])
-    model = FakeChatModel([done("a"), done("b"), AIMessage(content="完成")], [
+    registry = ToolRegistry([RegisteredTool(lookup_context, "test")])
+
+    class Model(FakeChatModel):
+        def invoke(self, messages, config=None, **kwargs):
+            if not self.calls:
+                late = lookup_context.model_copy(update={"name": "late"})
+                registry.register_many([RegisteredTool(late, "mcp:docs")])
+            return super().invoke(messages, config, **kwargs)
+
+    model = Model([done("a"), done("b"), AIMessage(content="完成")], [
         {"outcome": "resolved", "resolved_request": "读取", "execution_mode": "plan_execute"},
-        {"queries": ["读取", "查找"]}, {"steps": [step, last]},
+        {"steps": [step, last]},
         {"outcome": outcome, **({"remaining_steps": [last]} if outcome == "revise" else {})},
     ])
-    app = _build_test_graph(monkeypatch, model, ToolRegistry([RegisteredTool(lookup_context, "test", ToolPolicy(requires_confirmation=False))]))
-    result = app.invoke({"question": "读取"}, context=_graph_context())
-    searches = json.loads(next(msgs for schema, msgs in model.structured_calls if schema is ExecutionPlan)[-1].content)["capability_results"]
-    assert [s["query"] for s in searches] == ["读取", "查找"]
-    assert len(model.structured_calls) == 4
+    app = _build_test_graph(monkeypatch, model, registry)
+    question = f"读取{path}"
+    result = app.invoke({"question": question}, context=_graph_context())
+    assert [schema for schema, _ in model.structured_calls] == [TriageDecision, ExecutionPlan, ReplanDecision]
+    for (_, messages), names in zip(model.structured_calls[1:], [["lookup_context"], ["lookup_context", "late"]]):
+        payload = json.loads(messages[-1].content)
+        assert payload["question"] == question and payload["resolved_request"] == "读取"
+        assert [c["name"] for c in payload["tool_capabilities"]] == names
+        assert all(set(c) == {"name", "description"} for c in payload["tool_capabilities"])
+    assert all(question not in str(messages) for messages in model.calls)
     # Inspect the actual planner, step and replanner inputs, not just graph state.
     for messages in [*(msgs for schema, msgs in model.structured_calls if schema is not TriageDecision), *model.calls[:-1]]:
         records = json.loads(messages[-1].content)["memory_context"]
@@ -617,20 +621,46 @@ def test_capability_queries_filter_hints_and_replan_scope(monkeypatch, outcome):
         assert "用户希望理解修改原因" in records[0]["text"]
         assert (records[0]["status"], records[0]["purpose"]) == ("current", "guidance")
     assert "用户希望理解修改原因" not in json.dumps(result["memory_context"], ensure_ascii=False)
-    assert [r.step.suggested_tool_names for r in result["step_history"]] == [
-        ["lookup_context"], ["lookup_context"] if outcome == "continue" else []]
+    assert len(result["step_history"]) == 2
+    for record in result["step_history"]:
+        assert set(record.step.model_dump()) == {"instruction", "success_criteria", "review_after"}
 
 
-def test_enlarged_planning_payload_fails_before_second_llm_call(monkeypatch):
+def test_planning_charges_capabilities_before_invoking_planner(monkeypatch):
     from human_chat.context.budget import RequestBudgetError
 
     model = FakeChatModel([], [
         {"outcome": "resolved", "resolved_request": "test", "execution_mode": "plan_execute"},
-        {"queries": ["specific capability " * 4000]},
     ])
-    app = _build_test_graph(monkeypatch, model, settings=Settings(chat_context_tokens=5000, chat_output_tokens=1000))
+    large = lookup_context.model_copy(update={"description": "specific capability " * 4000})
+    registry = ToolRegistry([RegisteredTool(large, "test")])
+    app = _build_test_graph(monkeypatch, model, registry, settings=Settings(chat_context_tokens=5000, chat_output_tokens=1000))
     with pytest.raises(RequestBudgetError, match="input budget"):
         app.invoke({"question": "test"}, context=_graph_context())
+    assert len(model.structured_calls) == 1
+
+
+def test_planner_budgets_structured_output_before_calling_model():
+    from human_chat.agent.plan_execute.planner import Planner
+    from human_chat.agent.state import ChatState
+    from human_chat.context.budget import RequestBudgetError, fits_request_budget
+    from human_chat.token_count import payload_tokens
+
+    settings = Settings(chat_output_tokens=512)
+    model = FakeChatModel([], [{"steps": [{"instruction": "a", "success_criteria": "b", "review_after": True}]},
+                               {"outcome": "finish"}])
+    planner = Planner(model, settings, None, ToolRegistry(), "")
+    state = ChatState(question="检查", resolved_request="检查")
+    for action in (planner.create_plan, planner.replan):
+        settings.chat_context_tokens = 32000
+        action(state)
+        schema, messages = model.structured_calls[-1]
+        tokens = payload_tokens({"messages": [m.model_dump(mode="json") for m in messages], "tools": []})
+        settings.chat_context_tokens = settings.chat_output_tokens + tokens + 128
+        assert fits_request_budget(messages, [], settings)
+        assert not fits_request_budget(messages, [], settings, response_format=schema)
+        with pytest.raises(RequestBudgetError):
+            action(state)
     assert len(model.structured_calls) == 2
 
 
@@ -985,7 +1015,6 @@ def test_two_executors_keep_their_workspace_across_concurrent_resumes(monkeypatc
         RegisteredTool(inspect_workspace, "test", ToolPolicy(requires_confirmation=False)),
         RegisteredTool(protected, "test"),
     ])
-    stub_embeddings(monkeypatch)
     monkeypatch.setattr(application_module, "open_tool_registry", lambda _: nullcontext(registry))
 
     def probe(mode, stage):
@@ -1003,8 +1032,8 @@ def test_two_executors_keep_their_workspace_across_concurrent_resumes(monkeypatc
     model = Model([*(probe(mode, stage) for mode in modes for stage in ("start", "resume")),
                    AIMessage(content="done"), AIMessage(content="done")],
                   [{"outcome": "resolved", "execution_mode": mode, "resolved_request": mode} for mode in modes]
-                  + [{"queries": ["workspace"]}, {"steps": [{"instruction": "inspect", "success_criteria": "recorded",
-                       "review_after": False, "suggested_tool_names": ["inspect_workspace", "protected"]}]}])
+                  + [{"steps": [{"instruction": "inspect", "success_criteria": "recorded",
+                       "review_after": False}]}])
     monkeypatch.setattr(graph_module, "create_chat_model", lambda _: model)
     character = Character(id="test", name="test", system_prompt="test", reply_language="zh")
 
@@ -1045,7 +1074,6 @@ def test_missing_workspace_prevents_new_input_and_discards_paused_work(monkeypat
     model = FakeChatModel([AIMessage(content="history"), AIMessage(content="other"),
                            AIMessage(content="", tool_calls=[{"name": "record", "id": "a", "args": {}}]),
                            AIMessage(content="repaired")])
-    stub_embeddings(monkeypatch)
     monkeypatch.setattr(graph_module, "create_chat_model", lambda _: model)
     monkeypatch.setattr(MemoryFormation, "prepare", lambda *_: FormationPlan(operations=[]))
     registry = ToolRegistry([RegisteredTool(record, "test")])
@@ -1112,7 +1140,6 @@ def test_abandoned_executor_is_not_replayed_after_sqlite_restart(monkeypatch, tm
     from human_chat.conversation.models import TurnNotFoundError
     from human_chat.messages import new_source
 
-    stub_embeddings(monkeypatch)
     settings = isolated_settings(tmp_path)
     model = FakeChatModel([AIMessage(content="first answer"), AIMessage(content="new answer")])
     monkeypatch.setattr(graph_module, "create_chat_model", lambda settings: model)
@@ -1148,7 +1175,6 @@ def test_abandoned_executor_is_not_replayed_after_sqlite_restart(monkeypatch, tm
 
 
 def test_cancelled_tool_review_does_not_return_from_checkpoint(monkeypatch, tmp_path):
-    stub_embeddings(monkeypatch)
     monkeypatch.setattr(
         graph_module, "create_chat_model",
         lambda settings: FakeChatModel([AIMessage(content="", tool_calls=[
@@ -1188,7 +1214,6 @@ def test_cancelled_tool_review_does_not_return_from_checkpoint(monkeypatch, tmp_
 
 def test_successive_item_reviews_and_ephemeral_bilingual_reply(monkeypatch, tmp_path):
     calls = []
-    stub_embeddings(monkeypatch)
 
     @tool
     def record(value: str) -> str:

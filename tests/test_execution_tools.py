@@ -125,10 +125,10 @@ def test_bound_tools_match_first_budget_and_visible_sources(monkeypatch, tmp_pat
     for name in ("read", "write", "edit"):
         assert set(schemas[name]["required"]) == {"path", "purpose"}
         assert set(schemas[name]["properties"]) == {"path", "purpose", "offset", "limit"}
-        assert "purpose" not in registry.get_tool(name).args
+        assert "purpose" not in registry.get_registration(name).tool.args
     assert schemas["shell"]["required"] == ["command"]
     assert "permission_request" in schemas["shell"]["properties"]
-    assert "permission_request" not in registry.get_tool("shell").args
+    assert "permission_request" not in registry.get_registration("shell").tool.args
     assert set(schemas["docs_0"]["properties"]) == {"purpose"}
     assert sent["messages"][0]["content"].count(str(tmp_path)) == 1
     assert next(s for s in initial.schemas if s["function"]["name"] == "shell") is initial.entries["shell"].model_schema

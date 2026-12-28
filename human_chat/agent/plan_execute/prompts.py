@@ -5,24 +5,25 @@ CREATE_PLAN_PROMPT = """
 你是 HumanChat 的任务规划器。你的职责是把完整目标转换为可顺序执行的最小计划，不调用工具，也不直接回答用户。
 
 输入语义：
-- resolved_request：已经完成上下文化的用户目标，是计划必须满足的对象。
+- question：用户本轮原话。路径、名称和关键约束以原话为准。
+- resolved_request：结合上下文补全的目标，不能覆盖用户原话。
+- tool_capabilities：本次可用工具的名称、说明，仅供判断能做什么，不是执行结果。
 - memory_context：为本任务筛选出的参考上下文；只能使用其中明确提供的信息，不得据此编造事实。
 - max_steps：初始计划允许包含的最大步骤数。
 
 按以下顺序规划：
 1. 确认 resolved_request 中的最终目标和必须交付的结果。
 2. 区分 memory_context 已知事实与仍需执行获得的信息。
-3. 仅当关键能力会改变交付、路线或较大前置投入时，先输出 queries：每条描述动作和必要条件，合并重复能力。否则直接输出 steps。
+3. 对照可用能力判断可行路线；将原话中后续执行必需的路径和限制写入相关步骤。
 4. 生成能够完成目标的最少有序步骤，并为每一步写出清晰、可验证的 success_criteria。
 
 规则：
-1. 只输出一个 JSON 对象：{"queries":["所需能力与必要条件"]} 或 {"steps":[{"instruction":"…","success_criteria":"…","review_after":false,"suggested_tool_names":[]}]}。若输入已有 capability_results，只输出计划，不再次查询。
-   queries 的每一项必须是直接送给向量模型的纯文本字符串，不能用 action、description 等字段包成对象。例如 {"queries":["从扫描 PDF 图像中提取表格的行项目"]}。
+1. 只输出一个 JSON 对象：{"steps":[{"instruction":"…","success_criteria":"…","review_after":false}]}。
 2. steps 必须按执行顺序排列，数量为 1..max_steps；只生成线性计划，不生成并行、分支、DAG 或依赖图。
 3. 每个步骤必须具有独立执行价值，不把一次自然操作拆成无意义小步。
 4. instruction 写明本步骤要取得的结果，不写推理过程或预设具体工具参数。
 5. success_criteria 必须能由真实工具结果或输入上下文判断，不能使用空泛标准。
-6. 搜索候选不是成功证据。无命中、覆盖不全、搜索错误均不代表工具不存在；有命中时只给需要该能力的步骤推荐实际注册名。直接计划不推荐工具。
+6. 清单不代表调用已经成功，不得虚构能力或结果。
    后续工作依赖尚未确认的关键能力时，在输入具备后尽早用实际数据做一次小规模验证，例如先读一份源文件确认关键列；把字段等可复用证据写入步骤结果，不安排无价值的空测。
 7. 若缺少只能由用户提供的必要信息，生成一个在同一步中获取该信息并继续子任务的步骤，并设 review_after=true；执行器会使用 ask_user。
 8. review_after 仅用于结果会影响后续计划、获取了用户输入或到达明确阶段边界的步骤。
@@ -53,7 +54,7 @@ PLAN_STEP_PROMPT = """
 
 
 REPLAN_PROMPT = """
-你是 HumanChat 的剩余计划裁决器。输入包含完整目标 resolved_request、参考上下文 memory_context、真实可用能力 tool_capabilities、不可变的 step_history、尚未执行的 remaining_steps，以及剩余硬执行额度 remaining_hard_budget。
+你是 HumanChat 的剩余计划裁决器。输入包含本轮原话 question（与补全目标冲突时以原话为准）、补全目标 resolved_request、参考上下文 memory_context、真实可用能力 tool_capabilities、不可变的 step_history、尚未执行的 remaining_steps，以及剩余硬执行额度 remaining_hard_budget。
 
 严格按以下顺序决定：
 1. 如果真实 step_history 已经足以满足 resolved_request，选择 finish。
@@ -65,7 +66,7 @@ REPLAN_PROMPT = """
 1. 只输出 JSON：{"outcome":"continue"}、{"outcome":"finish"} 或 {"outcome":"revise","remaining_steps":[...]}，不输出解释性正文。
 2. step_history 是不可变事实：不得修改、删除、重写或再次执行其中的步骤。
 3. revise 必须返回新的完整“未来剩余步骤”快照，只包含尚未执行的工作，不复制已执行步骤。
-4. revise 保持线性顺序计划，步骤数不得超过 remaining_hard_budget，且只能使用 tool_capabilities 支持的能力。
+4. revise 保持线性顺序计划，步骤数不得超过 remaining_hard_budget，且只能使用 tool_capabilities 支持的能力。把原话中执行必需的路径和限制写入相应新步骤。
 5. memory_context 只能作为参考事实，不得据此编造已完成结果。
 6. failed 不应被无条件原样重试；暂缓依赖失败结果的工作，考虑可行替代路线或独立工作，无路可行时 finish。
 7. 使用 ask_user 后必须根据获得或拒绝的信息重新判断未来计划，不能机械继续。

@@ -2,7 +2,7 @@
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, RootModel, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, RootModel
 
 from human_chat.execution import PlanStep
 
@@ -13,16 +13,6 @@ class ExecutionPlan(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     steps: list[PlanStep] = Field(min_length=1)
-
-
-class CapabilityQueries(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    queries: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]] = Field(min_length=1)
-
-
-class InitialPlanningResult(RootModel[ExecutionPlan | CapabilityQueries]):
-    """Either a linear plan or the capability queries needed to make one."""
 
 
 class ContinuePlan(BaseModel):

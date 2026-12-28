@@ -1,5 +1,4 @@
 import json
-from types import SimpleNamespace
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -279,7 +278,6 @@ def test_selected_memory_reaches_real_graph_model_input(monkeypatch, tmp_path):
         memory_service=service,
         memory_retriever=retriever,
         tool_registry=ToolRegistry(),
-        tool_search=SimpleNamespace(search=lambda queries: []),
         context_builder=MemoryContextBuilder(retriever, selector, settings),
     )
     assert graph.invoke({"question": "代码审查Python"}, context={"work_dir": tmp_path})["assistant_text"] == "风险结论"
