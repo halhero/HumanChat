@@ -388,6 +388,21 @@ HUMANCHAT_MCP_ENABLED="true"
 HUMANCHAT_MCP_CONFIG_PATH="config/mcp_servers.json"
 ```
 
+On Windows, install Microsoft's [MXC](https://github.com/microsoft/mxc) separately
+for local stdio MCP and the restricted file/shell executors. Put the directory
+containing `wxc-exec.exe` on the backend process's `PATH`. Restart the terminal
+or IDE that launches HumanChat. From that same environment check
+`where.exe wxc-exec.exe` and `wxc-exec.exe --probe` (tested with 1.2.0).
+HumanChat does not install it or fall back to host execution. Without it,
+local stdio discovery and restricted tools fail; text chat and address-based
+MCP do not require MXC. The new built-in file/shell executors are not yet
+the default graph tools.
+
+Enable only trusted local servers. Discovery itself starts the service before
+any tool approval. Its preset allows reading Desktop and Documents, writing
+Downloads, and public outbound connections. Rejecting a call prevents that
+business invocation, not the earlier discovery.
+
 Local tools are ready first. Enabled MCP servers publish into the same running registry
 as each finishes; a failed connection is retried once after ten seconds. Tool names are prefixed with the server
 name and sensitive argument keys are redacted for review. Every MCP business call

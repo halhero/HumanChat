@@ -12,8 +12,18 @@ import pytest
 from human_chat.config import Settings
 from human_chat.mcp_config import McpConfigError, McpServerConfig, resolve_mcp_connection
 from human_chat.mcp_provider import McpAsyncBridge, McpToolProvider
+from human_chat.mcp_stdio import sandboxed_connection
+from human_chat.sandbox import SandboxError
 from human_chat.tool_registry import ToolRegistry
 from tests.test_execution_calls import _call, _run
+
+
+def test_missing_mxc_never_hands_original_command_to_sdk(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    connection = dict(transport="stdio", command=sys.executable, args=["-V"], cwd=str(tmp_path))
+    with pytest.raises(SandboxError, match="wxc-exec.exe"):
+        with sandboxed_connection(Settings(), connection):
+            pytest.fail("no transport may be exposed without MXC")
 
 
 def test_stdio_paths_are_relative_to_config_not_humanchat(tmp_path, monkeypatch):
