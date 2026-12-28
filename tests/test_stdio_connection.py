@@ -3,11 +3,13 @@
 import json
 import os
 import sys
+from pathlib import Path
 
 import anyio
 import mcp.client.stdio as stdio
 import pytest
 
+from human_chat.config import Settings
 from human_chat.mcp_config import McpConfigError, McpServerConfig, resolve_mcp_connection
 from human_chat.mcp_provider import McpAsyncBridge, McpToolProvider
 from human_chat.tool_registry import ToolRegistry
@@ -77,14 +79,25 @@ def test_stdio_discovery_retry_and_approved_calls_use_separate_connections(tmp_p
             await self.output.send((json.dumps(reply) + "\n").encode())
 
     async def connect(command, args, env, errlog, cwd):
-        key = args[0]
-        starts.append((key, cwd, env))
+        assert Path(command).name == "wxc-exec.exe" and "TOKEN" not in env
+        document = json.loads(Path(args[0]).read_text(encoding="utf-8"))
+        process = document["process"]
+        assert "timeout" not in process and not process["inheritDefaultEnv"]
+        assert document["network"] == {"egress": {"default": "allow"},
+                                       "ingress": {"default": "deny", "hostLoopback": "deny"}}
+        key = process["commandLine"].split()[-1]
+        starts.append((key, process["cwd"], dict(v.split("=", 1) for v in process["env"])))
         if key == "retry" and sum(s[0] == key for s in starts) == 1:
             raise FileNotFoundError("simulated launch failure")
         return Pipe(key)
 
     monkeypatch.setattr(stdio, "_create_platform_compatible_process", connect)
-    base = {"transport": "stdio", "command": "hc-nonexistent-stdio-test"}
+    monkeypatch.setattr("human_chat.tool_permissions._known_folder", lambda _: None)
+    launcher = tmp_path / "wxc-exec.exe"
+    launcher.touch()
+    monkeypatch.setenv("PATH", str(tmp_path))
+    baseline["PATH"] = str(tmp_path)
+    base = {"transport": "stdio", "command": sys.executable}
     servers = {
         "docs": McpServerConfig(connection={**base, "args": ["docs"],
                                 "env": {"USERNAME": "only-docs", "TOKEN": "${TEST_TOKEN}"}}),
@@ -92,7 +105,7 @@ def test_stdio_discovery_retry_and_approved_calls_use_separate_connections(tmp_p
     }
     bridge = McpAsyncBridge()
     try:
-        provider = McpToolProvider(config, bridge, concurrency=2, environment={"TEST_TOKEN": "explicit"})
+        provider = McpToolProvider(Settings(mcp_config_path=config / "mcp.json"), bridge, concurrency=2, environment={"TEST_TOKEN": "explicit"})
         registry = ToolRegistry()
         bridge.run(provider.publish(registry, servers), timeout=18, operation="stdio simulation")
         assert sorted(closed) == ["docs", "retry"]
@@ -109,9 +122,12 @@ def test_stdio_discovery_retry_and_approved_calls_use_separate_connections(tmp_p
             assert json.loads(replies[key].content[0]["text"]) == {"item": key}
         assert sorted(closed) == ["docs"] * 3 + ["retry"]
         assert sorted(s[0] for s in starts) == ["docs"] * 3 + ["retry"] * 2
+        assert len({env["TEMP"] for _, _, env in starts}) == len(starts)
         for key, cwd, env in starts:
             assert cwd == str(config if key == "docs" else tmp_path)
-            assert env == ({**baseline, "USERNAME": "only-docs", "TOKEN": "explicit"} if key == "docs" else baseline)
+            assert not Path(env["TEMP"]).exists()
+            expected = {**baseline, **dict.fromkeys(("TEMP", "TMP", "TMPDIR"), env["TEMP"])}
+            assert env == ({**expected, "USERNAME": "only-docs", "TOKEN": "explicit"} if key == "docs" else expected)
         assert os.environ.get("USERNAME") == baseline.get("USERNAME")
     finally:
         bridge.close()

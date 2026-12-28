@@ -18,7 +18,6 @@ from collections import Counter
 from collections.abc import Awaitable
 from concurrent.futures import TimeoutError as FutureTimeoutError
 from contextlib import contextmanager
-from pathlib import Path
 from typing import Annotated, Any
 
 import anyio
@@ -26,7 +25,9 @@ import httpx
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import InjectedToolArg
 
+from human_chat.config import Settings
 from human_chat.logging_config import get_logger
+from human_chat.sandbox import SandboxError
 from human_chat.mcp_config import (
     McpConfigError,
     McpServerConfig,
@@ -79,6 +80,8 @@ def _merge_mcp_result(content, artifact):
 def _transport_failure(error):
     from mcp.shared.exceptions import McpError
 
+    if isinstance(error, SandboxError):
+        return f"本地 MCP 启动失败，未执行：{error}"
     # The SDK opens transports inside AnyIO task groups. Do not treat an
     # unrelated programming error or a graph control signal as a tool result.
     if isinstance(error, ExceptionGroup):
@@ -233,9 +236,9 @@ class McpAsyncBridge:
 class McpToolProvider:
     """Discover each server independently on the bridge that owns its tools."""
 
-    def __init__(self, config_directory: Path, bridge: McpAsyncBridge, *, concurrency: int, environment):
+    def __init__(self, settings: Settings, bridge: McpAsyncBridge, *, concurrency: int, environment):
         self._concurrency = concurrency
-        self._config_directory = config_directory
+        self._settings = settings
         self._bridge = bridge
         self._environment = environment
 
@@ -262,7 +265,7 @@ class McpToolProvider:
 
     async def _publish_server(self, name, server, registry, semaphore, client_class):
         try:
-            connection = resolve_mcp_connection(name, server, self._config_directory,
+            connection = resolve_mcp_connection(name, server, self._settings.mcp_config_path.parent,
                                                 environment=self._environment)
         except McpConfigError:
             logger.exception("Invalid MCP connection configuration for %s", name)
@@ -346,6 +349,7 @@ class McpToolProvider:
                 server_name,
                 original_name,
                 server.tool_timeout_seconds,
+                local=mode == "mcp_stdio",
             )
             registrations.append(
                 RegisteredTool(
@@ -367,6 +371,10 @@ class McpToolProvider:
     ):
         """使用官方 Adapter 连接一个 Server 并获取 LangChain 工具对象。"""
 
+        if connection["transport"] == "stdio":
+            from human_chat.mcp_stdio import discover_stdio_tools
+            return await discover_stdio_tools(self._settings, connection, server_name, client_class)
+
         client = client_class(
             {server_name: connection},
             # Keep the wire name until filtering and validation are complete.
@@ -383,6 +391,8 @@ class McpToolProvider:
         server_name: str,
         original_name: str,
         timeout: float,
+        *,
+        local: bool,
     ) -> None:
         """为仅支持异步调用的 MCP 工具补充受超时保护的同步入口。
 
@@ -405,12 +415,14 @@ class McpToolProvider:
             **arguments,
         ):
             try:
-                result = self._bridge.run(
-                    coroutine(runtime=runtime, **arguments),
-                    timeout=timeout,
-                    operation=f"MCP 工具 '{server_name}:{original_name}' 调用",
-                )
-            except (ExceptionGroup, McpError, RuntimeError, httpx.HTTPError, OSError, EOFError,
+                call = coroutine(runtime=runtime, **arguments)
+                if local:
+                    # Cancel in the owning loop, waiting for stdio shutdown before returning.
+                    result = self._bridge.submit(asyncio.wait_for(call, timeout)).result()
+                else:
+                    result = self._bridge.run(call, timeout=timeout,
+                                              operation=f"MCP 工具 '{server_name}:{original_name}' 调用")
+            except (ExceptionGroup, McpError, SandboxError, RuntimeError, httpx.HTTPError, OSError, EOFError,
                     anyio.EndOfStream, anyio.BrokenResourceError, anyio.ClosedResourceError) as exc:
                 if runtime is None:  # Direct invocation outside ToolNode has no call ID.
                     raise

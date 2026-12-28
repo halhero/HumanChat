@@ -12,6 +12,7 @@ from langchain_core.tools import tool
 import human_chat.mcp_provider as mcp
 import human_chat.local_tool_discovery as local_provider
 from human_chat.local_tool_discovery import bind_builtin_tools, discover_local_tools
+from human_chat.config import Settings
 from human_chat.mcp_config import McpConfig, McpConfigError, McpServerConfig, load_mcp_config
 from human_chat.mcp_provider import McpAsyncBridge
 from human_chat.tool_registry import (
@@ -180,7 +181,7 @@ def test_mcp_names_and_root_conflicts_are_resolved_before_publication(tmp_path, 
     server = McpServerConfig(connection=connection, exclude_tools=["skip.this"])
     bridge = McpAsyncBridge()
     try:
-        provider = mcp.McpToolProvider(tmp_path, bridge, concurrency=1, environment={})
+        provider = mcp.McpToolProvider(Settings(mcp_config_path=tmp_path / "mcp.json"), bridge, concurrency=1, environment={})
         entries = provider._build_registrations("github", server, tools)
         mapping = {e.original_name: e.name for e in entries}
         assert set(mapping) == set(names[:-1])
@@ -208,7 +209,7 @@ def test_mcp_names_and_root_conflicts_are_resolved_before_publication(tmp_path, 
 
 def test_duplicate_remote_address_drops_whole_group(tmp_path, caplog):
     server = McpServerConfig(connection={"transport": "stdio", "command": "unused", "args": []})
-    provider = mcp.McpToolProvider(tmp_path, None, concurrency=1, environment={})
+    provider = mcp.McpToolProvider(Settings(mcp_config_path=tmp_path / "mcp.json"), None, concurrency=1, environment={})
     tools = [demo_tool.model_copy(update={"name": n}) for n in ("files", "files", "list")]
     registry = ToolRegistry(provider._build_registrations("archive", server, tools))
     assert [t.name for t in registry.registrations()] == ["archive_list"]
@@ -303,7 +304,6 @@ def test_mcp_bridge_reports_event_loop_startup_failure(monkeypatch):
 
 def test_registry_exit_waits_for_discovery_cleanup_and_cancels_retry_and_queue(monkeypatch, tmp_path):
     from concurrent.futures import ThreadPoolExecutor
-    from human_chat.config import Settings
     from human_chat import tool_resources
 
     active, retrying, cleaning, release, cleaned = (threading.Event() for _ in range(5))
@@ -355,7 +355,6 @@ def test_registry_exit_waits_for_discovery_cleanup_and_cancels_retry_and_queue(m
 
 @pytest.mark.parametrize("scope", ["default_policy", "tool_policies"])
 def test_removed_policy_is_invalid_even_on_disabled_service(tmp_path, scope):
-    from human_chat.config import Settings
     from human_chat.tool_resources import open_tool_registry
 
     example = Path(__file__).parents[1] / "config" / "mcp_servers.example.json"
@@ -371,7 +370,8 @@ def test_removed_policy_is_invalid_even_on_disabled_service(tmp_path, scope):
             pytest.fail("MCP startup accepted a removed policy field")
 
 
-def test_local_stdio_mcp_adapter_discovers_and_invokes_real_proxy(tmp_path):
+def test_local_stdio_mcp_adapter_discovers_and_invokes_real_proxy(tmp_path, monkeypatch):
+    monkeypatch.setattr("human_chat.tool_permissions._known_folder", lambda _: None)
     server_code = (
         "from mcp.server.fastmcp import FastMCP\n"
         "from mcp.types import ToolAnnotations\n"
@@ -385,7 +385,7 @@ def test_local_stdio_mcp_adapter_discovers_and_invokes_real_proxy(tmp_path):
     registry = ToolRegistry()
     bridge = McpAsyncBridge()
     try:
-        provider = mcp.McpToolProvider(tmp_path, bridge, concurrency=1, environment={})
+        provider = mcp.McpToolProvider(Settings(mcp_config_path=tmp_path / "mcp.json"), bridge, concurrency=1, environment={})
         bridge.submit(provider.publish(registry, {"fixture": server})).result(timeout=30)
         entry, = registry.registrations()
         assert entry.original_name == "echo.text" and entry.execution_mode == "mcp_stdio"
@@ -422,7 +422,7 @@ def test_servers_publish_independently_and_return_slot_during_retry(monkeypatch,
         config = McpConfig(servers={n: McpServerConfig(connection={"transport": "stdio", "command": "unused", "args": []})
                                     for n in ("docs", "docs_search")}, max_concurrent_server_discoveries=1)
         registry = ToolRegistry()
-        provider = mcp.McpToolProvider(tmp_path, None, concurrency=config.max_concurrent_server_discoveries, environment={})
+        provider = mcp.McpToolProvider(Settings(mcp_config_path=tmp_path / "mcp.json"), None, concurrency=config.max_concurrent_server_discoveries, environment={})
         monkeypatch.setattr(mcp, "_load_mcp_client_class", lambda: object)
         monkeypatch.setattr(mcp.McpToolProvider, "_discover_tools", discover)
         monkeypatch.setattr(mcp.asyncio, "sleep", delay)

@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from langchain_mcp_adapters.tools import convert_mcp_tool_to_langchain_tool
 from mcp.types import CallToolResult, TextContent, Tool
 
+from human_chat.config import Settings
 from human_chat.mcp_config import McpServerConfig
 from human_chat.mcp_provider import McpAsyncBridge, McpToolProvider
 from human_chat.tool_registry import ToolRegistry
@@ -66,7 +67,7 @@ def test_http_results_reach_model_once_and_denial_sends_no_call(tmp_path, monkey
             thread = threading.Thread(target=http.serve_forever, daemon=True)
             thread.start()
             try:
-                provider = McpToolProvider(tmp_path, bridge, concurrency=1, environment={})
+                provider = McpToolProvider(Settings(mcp_config_path=tmp_path / "mcp.json"), bridge, concurrency=1, environment={})
                 registry = ToolRegistry()
                 config = McpServerConfig(connection={"transport": "streamable_http",
                                                      "url": f"http://127.0.0.1:{http.server_port}/mcp"})
@@ -125,7 +126,7 @@ def test_lost_creation_reply_does_not_retry_or_stop_sibling(tmp_path):
     config = McpServerConfig(connection={"transport": "http", "url": "http://unused"}, tool_timeout_seconds=0.3)
     bridge = McpAsyncBridge()
     try:
-        provider = McpToolProvider(tmp_path, bridge, concurrency=1, environment={})
+        provider = McpToolProvider(Settings(mcp_config_path=tmp_path / "mcp.json"), bridge, concurrency=1, environment={})
         registry = ToolRegistry(provider._build_registrations("docs", config, [tool]))
         replies, _ = _run(registry, tmp_path, [_call(key, "docs_ticket", case=key) for key in ("lost", "other")], decide)
         assert calls == ["lost", "other"]

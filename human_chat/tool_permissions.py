@@ -3,8 +3,10 @@
 import ctypes
 import os
 import stat
+import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
+from uuid import UUID
 
 from human_chat.config import PROJECT_ROOT, Settings
 from human_chat.memory.resources import memory_sidecar_path
@@ -45,22 +47,41 @@ class PathRule:
 class PermissionPolicy:
     rules: tuple[PathRule, ...]
     denied: tuple[Path, ...]
+    default_access: str
     # Under these roots only the listed subtrees are in scope. No session enumeration.
     private_roots: tuple[tuple[Path, tuple[Path, ...]], ...] = ()
     allow_public_egress: bool = False
     public_egress: bool = False
+    enumerate_only: tuple[Path, ...] = ()
+
+    def __post_init__(self):
+        # BaseContainer allows a more specific child grant beneath a denied
+        # parent. Never emit such exceptions beneath a mandatory prohibition.
+        rules = merge_rules(self.rules)
+        object.__setattr__(self, "rules", tuple(r for r in rules if not self.prohibited(r.path)))
+        if any(self.prohibited(p) for p in self.enumerate_only):
+            raise PermissionDenied("运行依赖与禁止路径冲突")
+
+    def prohibited(self, target: Path) -> bool:
+        return any(target.is_relative_to(p) for p in self.denied) or any(
+            target.is_relative_to(root) and not any(target.is_relative_to(p) for p in allowed)
+            for root, allowed in self.private_roots
+        )
+
+    def with_temp(self, directory: Path) -> "PermissionPolicy":
+        bound = replace(self, rules=(*self.rules, PathRule(directory, "read_write")))
+        if bound.rule_for(directory).access != "read_write":
+            raise PermissionDenied("临时目录无法安全授权")
+        return bound
 
     def rule_for(self, target: Path) -> PathRule:
-        for path in self.denied:
-            if target.is_relative_to(path):
-                raise PermissionDenied(f"禁止访问：{target}")
-        for root, allowed in self.private_roots:
-            if target.is_relative_to(root) and not any(target.is_relative_to(p) for p in allowed):
-                raise PermissionDenied(f"不能访问其他会话或用户的目录：{target}")
+        if self.prohibited(target):
+            raise PermissionDenied(f"禁止访问：{target}")
         for rule in self.rules:
             if target.is_relative_to(rule.path):
                 return rule
-        return PathRule(Path(target.anchor), "read")
+        return PathRule(Path(target.anchor), self.default_access,
+                        "none" if self.default_access == "none" else "read_write")
 
 
 def merge_rules(rules) -> tuple[PathRule, ...]:
@@ -79,8 +100,7 @@ def merge_rules(rules) -> tuple[PathRule, ...]:
     return tuple(sorted(merged.values(), key=lambda r: (-len(r.path.parts), r.path)))
 
 
-def builtin_policy(settings: Settings, work_dir: Path, *, shell: bool, temp_dir: Path | None = None) -> PermissionPolicy:
-    """No filesystem scan. The per-call temporary directory is known only at launch."""
+def _protected_paths(settings: Settings) -> tuple[Path, ...]:
     home = Path.home()
     local = Path(os.environ["LOCALAPPDATA"])
     protected = [
@@ -96,15 +116,78 @@ def builtin_policy(settings: Settings, work_dir: Path, *, shell: bool, temp_dir:
                  memory_sidecar_path(settings.memory_path, "jobs"))
     for db in databases:
         protected.extend(Path(f"{db}{suffix}") for suffix in ("", "-wal", "-shm", "-journal"))
-    rules = [PathRule(work_dir, "read_write" if shell else "read")]
-    if temp_dir is not None:
-        rules.append(PathRule(temp_dir, "read_write"))
-    return PermissionPolicy(
-        rules=merge_rules(rules),
-        denied=tuple(Path(os.path.normpath(p)) for p in protected),
+    return tuple(Path(os.path.abspath(p)) for p in protected)
+
+
+def mcp_run_root() -> Path:
+    return Path(os.environ["LOCALAPPDATA"]) / "HumanChat/mcp-runs"
+
+
+def builtin_policy(settings: Settings, work_dir: Path, *, shell: bool, temp_dir: Path | None = None) -> PermissionPolicy:
+    home = Path.home()
+    policy = PermissionPolicy(
+        rules=(PathRule(work_dir, "read_write" if shell else "read"),),
+        denied=(*_protected_paths(settings), mcp_run_root()),
+        default_access="read",
         private_roots=((work_dir.parent, (work_dir,)), (home.parent, (home, home.parent / "Public"))),
         allow_public_egress=shell,
     )
+    return policy.with_temp(temp_dir) if temp_dir is not None else policy
+
+
+_MCP_FOLDERS = (
+    ("B4BFCC3A-DB2C-424C-B029-7FE99A87C641", "read"),         # Desktop
+    ("FDD39AD0-238F-46AF-ADB4-6C85480369C7", "read"),         # Documents
+    ("374DE290-123F-4565-9164-39C4925E467B", "read_write"),   # Downloads
+)
+
+
+def _known_folder(folder_id: str) -> Path | None:
+    result = ctypes.c_wchar_p()
+    try:
+        status = ctypes.windll.shell32.SHGetKnownFolderPath(
+            UUID(folder_id).bytes_le, 0, None, ctypes.byref(result),
+        )
+        if status == 0 and result.value:
+            directory = resolve_target(result.value)
+            if directory.is_dir():
+                return directory.resolve(strict=True)
+        return None
+    finally:
+        ctypes.windll.ole32.CoTaskMemFree(result)
+
+
+def stdio_policy(settings: Settings, program: Path, temp: Path) -> PermissionPolicy:
+    """Only executable dependencies and the three selected folders, never cwd or arguments."""
+    home = Path.home()
+    rules = []
+    for folder_id, access in _MCP_FOLDERS:
+        directory = _known_folder(folder_id)
+        if directory is not None:
+            rules.append(PathRule(directory, access, access))
+    dependencies = [program]
+    enumerate_only = ()
+    base, prefix = Path(sys.base_prefix), Path(sys.prefix)
+    base_python = base / "python.exe"
+    if program in (Path(sys.executable).resolve(), base_python):
+        dependencies.extend([base / "Lib", base / "DLLs"])
+        for pattern in ("python*.dll", "vcruntime*.dll", "zlib.dll"):
+            dependencies.extend(base.glob(pattern))
+        if prefix != base and program != base_python:
+            # The Windows venv launcher queries its base directory before
+            # starting python.exe. It does not need to read the entire prefix.
+            enumerate_only = (base,)
+            dependencies.extend([prefix / "pyvenv.cfg", prefix / "Lib", base_python])
+    rules.extend(PathRule(path, "read", "read") for path in dependencies)
+    policy = PermissionPolicy(
+        rules=tuple(rules), default_access="none", public_egress=True,
+        denied=(*_protected_paths(settings), Path(os.environ["LOCALAPPDATA"]) / "HumanChat/workspaces"),
+        private_roots=((home.parent, (home,)), (mcp_run_root(), (temp,))),
+        enumerate_only=enumerate_only,
+    )
+    for path in dependencies:
+        policy.rule_for(path)
+    return policy.with_temp(temp)
 
 
 def _check_account_access(path: Path, access: str, directory: bool) -> None:
@@ -184,7 +267,7 @@ class PermissionRequest:
         rules = {rule.path: rule for rule in base.rules}
         for grant in self.filesystem:
             rules[grant.path] = PathRule(grant.path, grant.access, base.rule_for(grant.path).max_access)
-        return replace(base, rules=merge_rules(rules.values()),
+        return replace(base, rules=tuple(rules.values()),
                        public_egress=base.public_egress or self.network_reason is not None)
 
 

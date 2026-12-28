@@ -31,7 +31,7 @@ def open_tool_registry(settings: Settings) -> Iterator[ToolRegistry]:
 
     bridge = McpAsyncBridge()
     try:
-        provider = McpToolProvider(settings.mcp_config_path.parent, bridge,
+        provider = McpToolProvider(settings, bridge,
                                    concurrency=configuration.max_concurrent_server_discoveries,
                                    environment=settings.mcp_environment())
         registry.mark_sources_pending(f"mcp:{name}" for name in enabled_mcp_servers)

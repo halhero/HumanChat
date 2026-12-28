@@ -1,4 +1,4 @@
-"""One Windows ProcessContainer per approved built-in tool invocation."""
+"""Encode an effective policy for MXC and run one-shot built-in tools."""
 
 import ctypes
 import json
@@ -14,7 +14,7 @@ from threading import Lock
 from human_chat.local_tools import file_worker
 from human_chat.logging_config import get_logger
 from human_chat.powershell import PowerShell, candidates
-from human_chat.tool_permissions import PermissionPolicy, builtin_policy
+from human_chat.tool_permissions import PermissionDenied, PermissionPolicy, builtin_policy
 
 logger = get_logger(__name__)
 
@@ -40,17 +40,19 @@ def _claim_target(path: Path):
             _active_paths.remove(path)
 
 
-def _filesystem(policy: PermissionPolicy, temp: Path) -> dict:
+def _filesystem(policy: PermissionPolicy) -> dict:
     # A denied parent with explicit child exceptions avoids scanning user or session directories.
-    paths = {Path(drive): "read" for drive in os.listdrives()
-             if ctypes.windll.kernel32.GetDriveTypeW(drive) in (2, 3, 5, 6)}
+    paths = {}
+    if policy.default_access == "read":
+        paths = {Path(drive): "read" for drive in os.listdrives()
+                 if ctypes.windll.kernel32.GetDriveTypeW(drive) in (2, 3, 5, 6)}
     for root, allowed in policy.private_roots:
         paths[root] = "none"
-        for child in allowed:
-            paths[child] = "read"
+        if policy.default_access == "read":
+            for child in allowed:
+                paths[child] = "read"
     for rule in policy.rules:
         paths[rule.path] = rule.access
-    paths[temp] = "read_write"
     for denied in policy.denied:
         # PSEC resolves the parent, even for a nonexistent deny target. Deny the
         # first absent component instead; never omit a protected subtree.
@@ -61,33 +63,46 @@ def _filesystem(policy: PermissionPolicy, temp: Path) -> dict:
                 break
             except FileNotFoundError:
                 denied = denied.parent
-        if original != denied and any(p.is_relative_to(denied) and level != "none" for p, level in paths.items()):
-            raise SandboxError(f"无法在保留禁止路径 {original} 的同时准确授权，本次未执行。")
+        if original != denied:
+            # Expanding a deny to a missing parent would also block creation
+            # of that parent when the surrounding directory is writable.
+            if any(p.is_relative_to(denied) and level != "none" for p, level in paths.items()) or (
+                not policy.prohibited(denied) and policy.rule_for(denied).access == "read_write"
+            ):
+                raise SandboxError(f"无法在保留禁止路径 {original} 的同时准确授权，本次未执行。")
         paths[denied] = "none"
     return {key: [str(p) for p, level in paths.items() if level == access] for key, access in (
         ("readonlyPaths", "read"), ("readwritePaths", "read_write"), ("deniedPaths", "none"),
     )}
 
 
-def _configuration(command, policy, work_dir, temp, shell):
+def mxc_config(command, policy: PermissionPolicy, cwd: Path, env: dict[str, str]):
+    config = {
+        "version": "1.0.0",
+        "containment": "processcontainer",
+        "lifecycle": {"destroyOnExit": True},
+        "process": {"commandLine": subprocess.list2cmdline(command), "cwd": str(cwd),
+                    "env": [f"{key}={value}" for key, value in env.items()], "inheritDefaultEnv": False},
+        "filesystem": _filesystem(policy),
+        "network": {"egress": {"default": "allow" if policy.public_egress else "deny"},
+                    "ingress": {"default": "deny", "hostLoopback": "deny"}},
+        "ui": {"disable": True},
+    }
+    if policy.enumerate_only:
+        config["processContainer"] = {"filesystem": {"enumeratePaths": list(map(str, policy.enumerate_only))}}
+    return config
+
+
+def _builtin_config(command, policy, work_dir, temp, shell):
     keys = ["SYSTEMROOT", "LOCALAPPDATA"]
     if shell:
         keys += ["USERPROFILE", "PATH", "PATHEXT", "COMSPEC", "WINDIR", "PROGRAMFILES",
                  "PROGRAMFILES(X86)", "PROGRAMDATA", "APPDATA", "PSMODULEPATH"]
-    env = [f"{key}={os.environ[key]}" for key in keys if key in os.environ]
-    # PSEC may redirect TEMP/TMP. The tool entry point restores both from TMPDIR.
-    env.extend(f"{key}={temp}" for key in ("TEMP", "TMP", "TMPDIR"))
-    return {
-        "version": "1.0.0",
-        "containment": "processcontainer",
-        "lifecycle": {"destroyOnExit": True},
-        "process": {"commandLine": subprocess.list2cmdline(command), "cwd": str(work_dir),
-                    "env": env, "timeout": 120000},
-        "filesystem": _filesystem(policy, temp),
-        "network": {"egress": {"default": "allow" if shell and policy.public_egress else "deny"},
-                    "ingress": {"default": "deny", "hostLoopback": "deny"}},
-        "ui": {"disable": True},
-    }
+    env = {key: os.environ[key] for key in keys if key in os.environ}
+    env.update(dict.fromkeys(("TEMP", "TMP", "TMPDIR"), str(temp)))
+    config = mxc_config(command, policy.with_temp(temp), work_dir, env)
+    config["process"]["timeout"] = 120000
+    return config
 
 
 def _check_executor(result):
@@ -193,7 +208,7 @@ class SandboxExecutor:
         started = False
         try:
             with TemporaryDirectory(dir=work_dir, prefix=".tool-") as temp:
-                config = _configuration(command, policy, work_dir, Path(temp), shell)
+                config = _builtin_config(command, policy, work_dir, Path(temp), shell)
                 # The workspace parent is denied to all sessions. Only the host reads the config.
                 with NamedTemporaryFile(dir=work_dir.parent, suffix=".json", mode="w",
                                         encoding="utf-8", delete_on_close=False) as file:
@@ -208,6 +223,8 @@ class SandboxExecutor:
                     result = subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
                     _check_executor(result)
                     return result
+        except PermissionDenied as exc:
+            raise SandboxError(f"无法授权临时目录，本次未执行：{exc}") from exc
         except OSError as exc:
             if started:
                 raise SandboxError(f"沙箱通信或清理失败，无法确认修改结果，请先检查文件内容：{exc}") from exc
