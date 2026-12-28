@@ -111,12 +111,14 @@ def _protected_paths(settings: Settings) -> tuple[Path, ...]:
         home / "AppData/Roaming/Mozilla/Firefox/Profiles",
         local / "Microsoft/Credentials", home / "AppData/Roaming/Microsoft/Credentials",
     ]
+    if settings._dotenv_path is not None:
+        protected.append(settings._dotenv_path)
     databases = (settings.memory_path, settings.checkpoint_path,
                  memory_sidecar_path(settings.memory_path, "search"),
                  memory_sidecar_path(settings.memory_path, "jobs"))
     for db in databases:
         protected.extend(Path(f"{db}{suffix}") for suffix in ("", "-wal", "-shm", "-journal"))
-    return tuple(Path(os.path.abspath(p)) for p in protected)
+    return tuple(dict.fromkeys(Path(os.path.abspath(p)) for p in protected))
 
 
 def mcp_run_root() -> Path:

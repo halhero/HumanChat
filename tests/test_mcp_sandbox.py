@@ -242,7 +242,7 @@ def _run_probe(tmp_path, policy, code, *args):
     result = subprocess.run([shutil.which("wxc-exec.exe"), str(path)], timeout=15, capture_output=True,
                             creationflags=subprocess.CREATE_NO_WINDOW)
     assert result.returncode == 0, result.stderr
-    return result.stdout.splitlines()
+    return result
 
 
 ACCESS = """
@@ -299,7 +299,7 @@ def test_real_no_exception_under_prohibited_child(tmp_path, folders):
         fs = _filesystem(policy)
         assert str(hidden) in fs["deniedPaths"] and str(files[1]) not in fs["readwritePaths"]
         assert policy.rule_for(files[2]).access.encode() == expected
-        assert _run_probe(tmp_path, policy, ACCESS, *files) == [b"read_write", b"none", expected]
+        assert _run_probe(tmp_path, policy, ACCESS, *files).stdout.splitlines() == [b"read_write", b"none", expected]
         assert files[1].read_bytes() == b"fixture"
 
 
@@ -317,7 +317,7 @@ def test_real_shared_folder_intersection_and_nested_downloads(tmp_path, folders,
     expected = ["read", "read_write" if nested else "read", "none", "none"]
     assert [policy.rule_for(p).access for p in files] == expected
     assert _filesystem(replace(policy, rules=tuple(reversed(policy.rules)))) == _filesystem(policy)
-    assert _run_probe(tmp_path, policy, ACCESS, *files) == [s.encode() for s in expected]
+    assert _run_probe(tmp_path, policy, ACCESS, *files).stdout.splitlines() == [s.encode() for s in expected]
 
 
 def test_network_preset_and_real_host_loopback_isolation(tmp_path, folders):
@@ -338,5 +338,48 @@ def test_network_preset_and_real_host_loopback_isolation(tmp_path, folders):
                                          "ingress": {"default": "deny", "hostLoopback": "deny"}}
             assert config["ui"]["disable"] is True
             if base is mcp or base is granted:
-                code, = _run_probe(tmp_path, base, probe, port)
+                code, = _run_probe(tmp_path, base, probe, port).stdout.splitlines()
                 assert int(code) != 0
+
+
+def test_loaded_env_cannot_be_granted_even_inside_writable_folder(tmp_path, folders, caplog):
+    from human_chat.config import PROJECT_ROOT
+    from human_chat.settings_editor import SettingsEditor
+
+    downloads = folders[-1]
+    private = downloads / "active.env"
+    other = downloads / "regular"
+    key = "synthetic-probe-value"
+    private.write_text(f"OPENAI_API_KEY={key}\n", encoding="utf-8")
+    other.touch()
+    settings, *_ = SettingsEditor(private, Settings()).prepare({})
+    assert settings._dotenv_path == private and settings.openai_api_key == key
+    work = tmp_path / "sessions/one"
+    work.mkdir(parents=True)
+    builtin = permissions.builtin_policy(settings, work, shell=False)
+    request = [{"path": str(downloads), "access": "read_write", "reason": "fixture"}]
+    builtin = permissions.permission_delta(builtin, request).apply_to(builtin)
+    probe = """
+import sys
+for mode in ("rb", "ab"):
+    try:
+        with open(sys.argv[1], mode):
+            print("unexpected access")
+    except PermissionError:
+        print("denied")
+with open(sys.argv[2], "wb") as f:
+    f.write(b"ok")
+"""
+    for policy in [builtin, _policy(settings)]:
+        result = _run_probe(tmp_path, policy, probe, private, other)
+        assert key.encode() not in result.stdout + result.stderr
+        assert result.stdout.splitlines() == [b"denied", b"denied"] and other.read_bytes() == b"ok"
+        fs = _filesystem(policy)
+        assert str(downloads) in fs["readwritePaths"]
+        for target in (private, PROJECT_ROOT / ".env"):
+            assert str(target) in fs["deniedPaths"]
+            with pytest.raises(permissions.PermissionDenied) as error:
+                permissions.permission_delta(policy, [{"path": str(target), "access": "read_write", "reason": "fixture"}])
+            assert key not in str(error.value)
+    assert key not in caplog.text
+    assert PROJECT_ROOT / ".env" in _policy(Settings()).denied
