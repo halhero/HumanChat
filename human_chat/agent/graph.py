@@ -23,9 +23,7 @@ from human_chat.memory.references import context_references
 from human_chat.memory.retrieval import MemoryRetriever
 from human_chat.memory.service import MemoryService
 from human_chat.messages import SourceMessage, message_text, new_source
-from human_chat.tool_discovery import make_search_tool
 from human_chat.tool_registry import ToolRegistry
-from human_chat.tool_review import ask_user
 from human_chat.tool_search import ToolSearch
 
 logger = get_logger(__name__)
@@ -43,12 +41,11 @@ def build_graph(
     character: Character,
 ):
     llm = create_chat_model(settings)
-    base_tools = [make_search_tool(tool_search), ask_user]
     run_react_agent = build_react_node(
-        llm, settings, base_tools, tool_registry, memory_service, persona_prompt(character),
+        llm, settings, tool_registry, memory_service, persona_prompt(character),
     )
     execute_plan_step = build_step_node(
-        llm, settings, base_tools, tool_registry, memory_service, character.reply_language,
+        llm, settings, tool_registry, memory_service, character.reply_language,
     )
     planner = Planner(
         llm=llm,

@@ -8,7 +8,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Literal
 
 from langgraph.runtime import RunControl
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
 if TYPE_CHECKING:
     from human_chat.conversation.interactions import TurnInteractions
@@ -63,12 +63,7 @@ class ConversationEvent:
 
 class ReviewDecisionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    decision: Literal[
-        "approve",
-        "reject",
-        "respond",
-        "stop",
-    ]
+    decision: Literal["respond", "stop"]
     message: str | None = None
 
     @field_validator("message")
@@ -86,36 +81,10 @@ class ReviewDecisionRequest(BaseModel):
         return self
 
 
-class ReviewItemDecision(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    id: str = Field(min_length=1)
-    decision: Literal["approve", "reject", "unavailable"]
-
-
-class ItemizedReviewRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    items: list[ReviewItemDecision] = Field(min_length=1)
-
-
-@dataclass(frozen=True)
-class PendingToolCall:
-    id: str
-    name: str
-    source: str | None
-    details: dict[str, Any]
-
-
-@dataclass(frozen=True)
-class ToolReview:
-    items: tuple[PendingToolCall, ...]
-
-
 @dataclass(frozen=True)
 class UserInputReview:
     question: str
 
-
-PendingReview = ToolReview | UserInputReview
 
 
 @dataclass
@@ -123,7 +92,7 @@ class ConversationTurn:
     id: str
     session_id: str
     status: TurnStatus = TurnStatus.RUNNING
-    pending_review: PendingReview | None = None
+    pending_review: UserInputReview | None = None
     interactions: TurnInteractions | None = None
     control: RunControl | None = None
     task: asyncio.Task | None = None

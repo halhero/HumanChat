@@ -2,7 +2,9 @@ import asyncio
 import json
 import time
 from contextlib import nullcontext
+from pathlib import Path
 from threading import Barrier, Event
+from unittest.mock import Mock
 from types import SimpleNamespace
 
 import pytest
@@ -19,9 +21,8 @@ from human_chat.application import open_human_chat_application
 from human_chat.character import Character, CharacterTtsConfig
 from human_chat.config import Settings
 from human_chat.conversation import ConversationService
-from human_chat.conversation.models import (
-    ItemizedReviewRequest, PendingToolCall, ReviewDecisionError, ReviewDecisionRequest, ToolReview, UserInputReview,
-)
+from human_chat.conversation.interactions import TurnInteractions
+from human_chat.conversation.models import ReviewDecisionError, ReviewNotPending
 from human_chat.memory.context import (
     Applicability,
     ContextAssessment,
@@ -40,7 +41,7 @@ from human_chat.session_workspace import workspace_path
 from human_chat.tool_registry import RegisteredTool, ToolPolicy, ToolRegistry
 from human_chat.tool_search import ToolSearch
 from tests.application_settings import isolated_settings
-from tests.model_fakes import AssessmentModel, FakeChatModel, discover, stub_embeddings
+from tests.model_fakes import AssessmentModel, FakeChatModel, stub_embeddings
 from tests.memory_fixtures import operation
 
 
@@ -48,6 +49,23 @@ from tests.memory_fixtures import operation
 def lookup_context(value: str) -> str:
     """Return test project context."""
     return f"context:{value}"
+
+
+def _graph_context():
+    return {"work_dir": Path.cwd(), "check_start": lambda *, approved: None}
+
+
+async def _items(events, count=1):
+    async with asyncio.timeout(10):
+        async for event in events:
+            if event.type == "review.updated" and len(event.data["items"]) == count:
+                return event.data["items"]
+            assert event.type not in {"review.required", "turn.resumed", "turn.failed"}
+    pytest.fail("turn ended before the expected running review")
+
+
+def _decide(service, stream, item, decision, **extra):
+    service.submit_review(stream.turn_id, item["item_id"], {"decision": decision, **extra})
 
 
 def _build_test_graph(
@@ -101,7 +119,7 @@ def test_direct_reply_reuses_first_model_response(monkeypatch):
     model = FakeChatModel([AIMessage(content="直接回答")])
     app = _build_test_graph(monkeypatch, model)
 
-    result = app.invoke({"question": "你好"})
+    result = app.invoke({"question": "你好"}, context=_graph_context())
 
     assert result["assistant_text"] == "直接回答"
     assert "屏幕回复必须使用 zh" in model.calls[0][0].content
@@ -146,13 +164,12 @@ def test_running_conversation_uses_late_mcp_tool_before_slow_server_finishes(mon
 
     def calls(name, *ids):
         return AIMessage(content="", tool_calls=[
-            {"name": name, "id": i, "args": {"path": "README.md"} if name == "read_project_file"
+            {"name": name, "id": i, "args": {"path": "README.md", "purpose": "读取说明"} if name == "read"
              else {"value": i}} for i in ids])
 
     class Model(FakeChatModel):
         def invoke(self, messages, config=None, **kwargs):
-            if len(self.calls) == 2:
-                assert "HumanChat" in messages[-1].content
+            if not self.calls:
                 assert "docs_write" not in self.visible_tools[-1]
                 release.set()
                 assert published.wait(5)
@@ -162,7 +179,7 @@ def test_running_conversation_uses_late_mcp_tool_before_slow_server_finishes(mon
             "suggested_tool_names": ["docs_write"]}
     done = AIMessage(content="", tool_calls=[{"name": "StepResultSubmission", "id": "done",
                       "args": {"status": "completed", "result": "fixture"}}])
-    model = Model([discover("read"), calls("read_project_file", "readme"), discover("write", "search2"),
+    model = Model([calls("read", "readme"),
                    calls("docs_write", "A", "B"), calls("docs_write", "C"), AIMessage(content="end"),
                    calls("docs_write", "step-write"), done, AIMessage(content="summary")],
                   [{"outcome": "resolved", "execution_mode": mode, "resolved_request": mode}
@@ -183,7 +200,7 @@ def test_running_conversation_uses_late_mcp_tool_before_slow_server_finishes(mon
         "docs": {"connection": {"transport": "http", "url": "http://localhost/unused"},
                  "tool_policies": {"write": {"requires_confirmation": False}}},
     }}))
-    settings = Settings(openai_api_key="test", react_tool_call_limit=4, mcp_enabled=True, mcp_config_path=config,
+    settings = Settings(openai_api_key="test", react_tool_call_limit=2, mcp_enabled=True, mcp_config_path=config,
                         session_dir=tmp_path/"sessions", memory_path=tmp_path/"memory.sqlite",
                         checkpoint_path=tmp_path/"checkpoint.sqlite", memory_extraction_enabled=False,
                         memory_semantic_enabled=False)
@@ -194,19 +211,20 @@ def test_running_conversation_uses_late_mcp_tool_before_slow_server_finishes(mon
             session = app.create_session()
             for mode in ("react", "plan"):
                 stream = await service.start_turn(session.id, mode)
-                events = [e async for e in service.iter_events(stream)]
-                assert events[-1].type == "review.required"
+                events = service.iter_events(stream)
+                item, = await _items(events)
                 assert executed == (["A"] if mode == "plan" and choice == "approve" else [])
-                items = events[-1].data["items"]
-                assert [(i["title"], i["details"]["value"]) for i in items] == [
-                    ("docs_write", "A" if mode == "react" else "step-write")]
-                stream = await service.resume_turn(stream.turn_id, decision=ReviewDecisionRequest(decision=choice))
-                events = [e async for e in service.iter_events(stream)]
+                assert "docs_write" in item["title"]
+                details = {row["label"]: row["value"] for row in item["details"]}
+                assert json.loads(details["参数"]) == {"value": "A" if mode == "react" else "step-write"}
+                _decide(service, stream, item, choice)
+                events = [e async for e in events]
+                assert not any(e.type == "review.updated" and e.data["items"] for e in events)
                 assert events[-1].type == "turn.completed"
             assert executed == (["A", "step-write"] if choice == "approve" else [])
-            results = {m.tool_call_id: m for m in model.calls[5] if isinstance(m, ToolMessage)}
+            results = {m.tool_call_id: m for m in model.calls[3] if isinstance(m, ToolMessage)}
             assert results["B"].status == results["C"].status == "error"
-            assert "docs_write" in model.visible_tools[6]
+            assert "docs_write" in model.visible_tools[4]
             replan = json.loads(next(msgs for schema, msgs in model.structured_calls if schema is ReplanDecision)[-1].content)
             assert "docs_write" in {t["name"] for t in replan["tool_capabilities"]}
             assert not slow_cancelled.is_set()
@@ -229,7 +247,7 @@ def test_speech_reuse_or_failure_preserves_screen_reply(monkeypatch, spoken, exp
         id="test", name="Test", system_prompt="test", reply_language="zh",
         tts=CharacterTtsConfig(ref_audio_path="unused", prompt_text="unused", text_lang=spoken),
     ))
-    events = list(graph.stream({"question": "问题"}, stream_mode=["values", "custom"]))
+    events = list(graph.stream({"question": "问题"}, context=_graph_context(), stream_mode=["values", "custom"]))
     assert [data["speech_text"] for mode, data in events if mode == "custom"] == expected
     assert [data for mode, data in events if mode == "values"][-1]["messages"][-1].content == "正文"
 
@@ -251,7 +269,7 @@ def test_translation_only_uses_provider_specific_options(monkeypatch, model_name
                               character=Character(id="fixture", name="Test", system_prompt="test",
                                                   reply_language="zh", tts=CharacterTtsConfig(
                                                       ref_audio_path="unused", prompt_text="unused", text_lang="ja")))
-    events = list(graph.stream({"question": "问题"}, stream_mode=["custom"]))
+    events = list(graph.stream({"question": "问题"}, context=_graph_context(), stream_mode=["custom"]))
     assert "extra_body" not in calls[0]
     assert calls[1:] == [expected_options]
     assert events == [("custom", {"speech_text": "本文"})]
@@ -281,7 +299,7 @@ def test_resolved_request_drives_recall_and_agent_without_replacing_original(mon
         context_builder=context_builder,
     )
 
-    result = app.invoke({"question": "继续"})
+    result = app.invoke({"question": "继续"}, context=_graph_context())
 
     assert context_builder.calls[0][0] == "继续整理 HumanChat 的 checkpoint 恢复流程。"
     assert "继续整理 HumanChat 的 checkpoint 恢复流程" in model.calls[0][0].content
@@ -342,7 +360,7 @@ def test_memory_assisted_understanding_keeps_triage_data_local(monkeypatch):
         memory_retriever=retriever,
     )
 
-    result = app.invoke({"question": "继续上次的 HumanChat 项目"})
+    result = app.invoke({"question": "继续上次的 HumanChat 项目"}, context=_graph_context())
 
     assert retriever.calls == [(
         "HumanChat 项目当前阶段",
@@ -375,7 +393,7 @@ def test_clarification_is_committed_without_memory_agent_or_tools(monkeypatch):
         context_builder=FailingContextBuilder(),
     )
 
-    result = app.invoke({"question": "把它发给他"})
+    result = app.invoke({"question": "把它发给他"}, context=_graph_context())
 
     assert result["assistant_text"] == "你希望把哪份内容发送给哪位接收者？"
     assert [message.content for message in result["messages"]] == [
@@ -407,7 +425,7 @@ def test_request_understanding_failure_stops_before_context_and_agent(monkeypatc
     )
 
     with pytest.raises(ValueError, match="resolved_request must not be empty"):
-        app.invoke({"question": "无法理解的请求"})
+        app.invoke({"question": "无法理解的请求"}, context=_graph_context())
 
     assert model.calls == []
 
@@ -424,53 +442,44 @@ def test_tool_result_stays_in_same_model_conversation(monkeypatch):
             }
         ],
     )
-    model = FakeChatModel([discover(), tool_call, AIMessage(content="基于工具结果回答")])
+    model = FakeChatModel([tool_call, AIMessage(content="基于工具结果回答")])
     registry = ToolRegistry(
         [RegisteredTool(tool=lookup_context, source="test", policy=ToolPolicy(requires_confirmation=False))]
     )
     app = _build_test_graph(monkeypatch, model, registry)
 
-    result = app.invoke({"question": "查看项目"})
+    result = app.invoke({"question": "查看项目"}, context=_graph_context())
 
     assert result["assistant_text"] == "基于工具结果回答"
-    assert len(model.calls) == 3
+    assert len(model.calls) == 2
     assert model.calls[-1][-1].content == "context:graph"
-    assert model.visible_tools[0] == ["search_tools", "ask_user"]
+    assert model.visible_tools[0] == ["lookup_context"]
     assert "lookup_context" in model.visible_tools[1]
     assert "tool_messages" not in result
     assert not any(isinstance(message, ToolMessage) for message in result["messages"])
     assert len(model.structured_calls) == 1
 
 
-def test_parallel_searches_merge_visible_names_and_keep_errors_paired(monkeypatch):
-    @tool
-    def other() -> str:
-        """Other action."""
-        return "other"
-
-    def embed(texts):
-        vectors = {"read": [1, 0], "other": [0, 1], "bad": []}
-        return [vectors[t] if t in vectors else ([1, 0] if t.startswith("lookup_context:") else [0, 1])
-                for t in texts]
-
-    batch = AIMessage(content="", tool_calls=[discover(q, q).tool_calls[0] for q in ("read", "other", "bad")])
+def test_parallel_tool_results_and_unknown_name_keep_ids(monkeypatch):
+    batch = AIMessage(content="", tool_calls=[
+        {"name": name, "args": {"value": key}, "id": key}
+        for name, key in [("lookup_context", "first"), ("lookup_context", "second"), ("absent", "bad")]])
     model = FakeChatModel([batch, AIMessage(content="ok")])
-    app = _build_test_graph(monkeypatch, model, ToolRegistry([RegisteredTool(t, "test", ToolPolicy(requires_confirmation=False)) for t in (lookup_context, other)]),
-                            embeddings=SimpleNamespace(embed_documents=embed))
-    app.invoke({"question": "test"})
-    assert set(model.visible_tools[1]) == {"search_tools", "ask_user", "lookup_context", "other"}
+    registry = ToolRegistry([RegisteredTool(lookup_context, "test", ToolPolicy(False))])
+    app = _build_test_graph(monkeypatch, model, registry)
+    app.invoke({"question": "test"}, context=_graph_context())
     assert {m.tool_call_id: m.status for m in model.calls[1] if isinstance(m, ToolMessage)} == {
-        "read": "success", "other": "success", "bad": "error"}
+        "first": "success", "second": "success", "bad": "error"}
 
 
 def test_guess_of_protected_name_neither_interrupts_nor_executes(monkeypatch):
-    call = AIMessage(content="", tool_calls=[{"name": "lookup_context", "args": {"value": "x"}, "id": "guess"}])
+    call = AIMessage(content="", tool_calls=[{"name": "absent", "args": {"value": "x"}, "id": "guess"}])
     model = FakeChatModel([call, AIMessage(content="unavailable")])
     registry = ToolRegistry([RegisteredTool(lookup_context, "test", ToolPolicy())])
-    result = _build_test_graph(monkeypatch, model, registry).invoke({"question": "test"})
+    result = _build_test_graph(monkeypatch, model, registry).invoke({"question": "test"}, context=_graph_context())
     assert result["assistant_text"] == "unavailable"
     error = model.calls[-1][-1]
-    assert error.tool_call_id == "guess" and error.status == "error" and "未加载" in error.content
+    assert error.tool_call_id == "guess" and error.status == "error" and "不可用" in error.content
 
 
 def test_loaded_tool_results_checked_before_next_model_request(monkeypatch):
@@ -481,12 +490,12 @@ def test_loaded_tool_results_checked_before_next_model_request(monkeypatch):
         """Return a large fixture."""
         return " oversized" * 10000
 
-    model = FakeChatModel([discover(), AIMessage(content="", tool_calls=[{"name": "large", "id": "big", "args": {}}])])
+    model = FakeChatModel([AIMessage(content="", tool_calls=[{"name": "large", "id": "big", "args": {}}])])
     app = _build_test_graph(monkeypatch, model, ToolRegistry([RegisteredTool(large, "test", ToolPolicy(requires_confirmation=False))]),
                             settings=Settings(chat_context_tokens=4000, chat_output_tokens=1000))
     with pytest.raises(RequestBudgetError, match="input budget"):
-        app.invoke({"question": "read"})
-    assert len(model.calls) == 2
+        app.invoke({"question": "read"}, context=_graph_context())
+    assert len(model.calls) == 1
 
 
 def test_tool_limit_reply_uses_final_reply_state(monkeypatch):
@@ -508,7 +517,7 @@ def test_tool_limit_reply_uses_final_reply_state(monkeypatch):
     )
     app = _build_test_graph(monkeypatch, model, registry)
 
-    result = app.invoke({"question": "连续查询项目"})
+    result = app.invoke({"question": "连续查询项目"}, context=_graph_context())
 
     assert result["assistant_text"] == "工具调用达到上限后的回答"
     assert len(model.calls) == 5
@@ -560,7 +569,7 @@ def test_plan_execute_runs_ordered_steps_without_leaking_agent_messages(monkeypa
     )
     app = _build_test_graph(monkeypatch, model)
 
-    result = app.invoke({"question": "读取配置并整理"})
+    result = app.invoke({"question": "读取配置并整理"}, context=_graph_context())
 
     assert result["assistant_text"] == "计划中的两个步骤已完成。"
     assert "屏幕回复必须使用 zh" in model.calls[-1][0].content
@@ -597,7 +606,7 @@ def test_capability_queries_filter_hints_and_replan_scope(monkeypatch, outcome):
         {"outcome": outcome, **({"remaining_steps": [last]} if outcome == "revise" else {})},
     ])
     app = _build_test_graph(monkeypatch, model, ToolRegistry([RegisteredTool(lookup_context, "test", ToolPolicy(requires_confirmation=False))]))
-    result = app.invoke({"question": "读取"})
+    result = app.invoke({"question": "读取"}, context=_graph_context())
     searches = json.loads(next(msgs for schema, msgs in model.structured_calls if schema is ExecutionPlan)[-1].content)["capability_results"]
     assert [s["query"] for s in searches] == ["读取", "查找"]
     assert len(model.structured_calls) == 4
@@ -621,7 +630,7 @@ def test_enlarged_planning_payload_fails_before_second_llm_call(monkeypatch):
     ])
     app = _build_test_graph(monkeypatch, model, settings=Settings(chat_context_tokens=5000, chat_output_tokens=1000))
     with pytest.raises(RequestBudgetError, match="input budget"):
-        app.invoke({"question": "test"})
+        app.invoke({"question": "test"}, context=_graph_context())
     assert len(model.structured_calls) == 2
 
 
@@ -653,7 +662,7 @@ def test_plan_review_after_uses_replan_finish_without_rewriting_history(monkeypa
     )
     app = _build_test_graph(monkeypatch, model)
 
-    result = app.invoke({"question": "检查状态后决定"})
+    result = app.invoke({"question": "检查状态后决定"}, context=_graph_context())
 
     assert result["plan_end_reason"] == "planner_finished"
     assert len(result["step_history"]) == 1
@@ -708,7 +717,7 @@ def test_failed_plan_step_revises_only_remaining_work(monkeypatch):
         ),
     )
 
-    result = app.invoke({"question": "完成任务"})
+    result = app.invoke({"question": "完成任务"}, context=_graph_context())
 
     assert result["plan_end_reason"] == "completed"
     assert [record.result.status for record in result["step_history"]] == [
@@ -753,7 +762,7 @@ def test_blocked_plan_step_ends_without_replan(monkeypatch):
     )
     app = _build_test_graph(monkeypatch, model)
 
-    result = app.invoke({"question": "完成外部任务"})
+    result = app.invoke({"question": "完成外部任务"}, context=_graph_context())
 
     assert result["plan_end_reason"] == "blocked"
     assert result["step_history"][0].result.status == "blocked"
@@ -803,7 +812,7 @@ def test_plan_step_tool_limit_becomes_failed_result(monkeypatch):
         settings=settings,
     )
 
-    result = app.invoke({"question": "查询多项上下文"})
+    result = app.invoke({"question": "查询多项上下文"}, context=_graph_context())
 
     assert result["step_history"][0].result.status == "failed"
     assert "工具调用上限" in result["step_history"][0].result.result
@@ -841,46 +850,10 @@ def test_plan_hard_limit_stops_before_another_step(monkeypatch):
     )
     app = _build_test_graph(monkeypatch, model, settings=settings)
 
-    result = app.invoke({"question": "执行受限任务"})
+    result = app.invoke({"question": "执行受限任务"}, context=_graph_context())
 
     assert result["plan_end_reason"] == "hard_limit"
     assert len(result["step_history"]) == 1
-
-
-def test_review_decisions_map_to_their_own_resume_protocol():
-    tool_review = ToolReview(tuple(
-        PendingToolCall(call_id, "lookup", "local", {}) for call_id in ("first", "second")
-    ))
-    user_input = UserInputReview("请补充")
-    with pytest.raises(ReviewDecisionError):
-        ConversationService._resume_value(user_input, ItemizedReviewRequest(
-            items=[{"id": "first", "decision": "approve"}]), {})
-    assert ConversationService._resume_value(
-        tool_review,
-        ReviewDecisionRequest(decision="approve"),
-        {"first": "ready", "second": "ready"},
-    ) == {"decisions": [{"type": "approve"}, {"type": "approve"}]}
-    assert ConversationService._resume_value(
-        user_input,
-        ReviewDecisionRequest(decision="respond", message="补充内容"),
-        {},
-    ) == {"decisions": [{"type": "respond", "message": "补充内容"}]}
-    assert ConversationService._resume_value(
-        user_input,
-        ReviewDecisionRequest(decision="stop"),
-        {},
-    ) == {
-        "decisions": [{
-            "type": "reject",
-            "message": "用户选择不提供该信息并停止当前步骤。",
-        }]
-    }
-    with pytest.raises(ReviewDecisionError):
-        ConversationService._resume_value(
-            tool_review,
-            ReviewDecisionRequest(decision="respond", message="不适用"),
-            {},
-        )
 
 
 def test_session_metadata_reads_do_not_check_checkpoint_or_rewrite_metadata(tmp_path, monkeypatch):
@@ -903,7 +876,7 @@ def test_disabled_extraction_does_not_read_graph_state_at_turn_end(tmp_path, mon
     with open_human_chat_application(isolated_settings(tmp_path)) as app:
         session = app.create_session()
         monkeypatch.setattr(app._graph, "get_state", lambda *_: pytest.fail("unnecessary snapshot"))
-        stream = app.stream_turn(session.id, "question", control=RunControl())
+        stream = app.stream_turn(session.id, "question", control=RunControl(), interactions=Mock(spec=TurnInteractions))
         if fail:
             with pytest.raises(ValueError, match="triage failed"):
                 list(stream)
@@ -1027,7 +1000,7 @@ def test_two_executors_keep_their_workspace_across_concurrent_resumes(monkeypatc
             return super().invoke(messages, config, **kwargs)
 
     modes = ("react", "plan_execute")
-    model = Model([discover(), *(probe(mode, stage) for mode in modes for stage in ("start", "resume")),
+    model = Model([*(probe(mode, stage) for mode in modes for stage in ("start", "resume")),
                    AIMessage(content="done"), AIMessage(content="done")],
                   [{"outcome": "resolved", "execution_mode": mode, "resolved_request": mode} for mode in modes]
                   + [{"queries": ["workspace"]}, {"steps": [{"instruction": "inspect", "success_criteria": "recorded",
@@ -1039,20 +1012,20 @@ def test_two_executors_keep_their_workspace_across_concurrent_resumes(monkeypatc
         with open_human_chat_application(isolated_settings(tmp_path), character=character) as app:
             service = ConversationService(app)
             sessions = {mode: app.create_session() for mode in modes}
-            turn_ids = []
+            pending = []
             for mode, session in sessions.items():
                 stream = await service.start_turn(session.id, mode)
-                events = [event async for event in service.iter_events(stream)]
-                assert events[-1].type == "review.required"
+                events = service.iter_events(stream)
+                item, = await _items(events)
                 assert seen[f"{mode}-start"] == workspace_path(session.id)
-                turn_ids.append(stream.turn_id)
+                pending.append((stream, events, item))
 
-            async def approve(turn_id):
-                stream = await service.resume_turn(turn_id, decision=ReviewDecisionRequest(decision="approve"))
-                events = [event async for event in service.iter_events(stream)]
+            async def approve(stream, events, item):
+                _decide(service, stream, item, "approve")
+                events = [event async for event in events]
                 assert events[-1].type == "turn.completed"
 
-            await asyncio.gather(*(approve(turn_id) for turn_id in turn_ids))
+            await asyncio.gather(*(approve(*entry) for entry in pending))
             for mode, session in sessions.items():
                 assert seen[f"{mode}-resume"] == workspace_path(session.id)
                 assert "work_dir" not in app._read_session_snapshot(session).values
@@ -1070,7 +1043,7 @@ def test_missing_workspace_prevents_new_input_and_discards_paused_work(monkeypat
         return "ok"
 
     model = FakeChatModel([AIMessage(content="history"), AIMessage(content="other"),
-                           discover(), AIMessage(content="", tool_calls=[{"name": "record", "id": "a", "args": {}}]),
+                           AIMessage(content="", tool_calls=[{"name": "record", "id": "a", "args": {}}]),
                            AIMessage(content="repaired")])
     stub_embeddings(monkeypatch)
     monkeypatch.setattr(graph_module, "create_chat_model", lambda _: model)
@@ -1108,13 +1081,15 @@ def test_missing_workspace_prevents_new_input_and_discards_paused_work(monkeypat
             assert not directory.exists() and not app._memory_worker.jobs.pending_sources()
             assert (await send(b, "independent"))[-1].type == "turn.completed"
             moved.rename(directory)
-            pending = (await send(a, "record"))[-1]
-            assert pending.type == "review.required" and app._memory_worker.jobs.pending_sources()
+            stream = await service.start_turn(a.id, "record")
+            events = service.iter_events(stream)
+            item, = await _items(events)
+            assert app._memory_worker.jobs.pending_sources()
             directory.rename(moved)
-            turn_id = pending.data["turn_id"]
-            stream = await service.resume_turn(turn_id, decision=ReviewDecisionRequest(decision="approve"))
-            events = [event async for event in service.iter_events(stream)]
-            assert [e.type for e in events] == ["turn.resumed", "turn.failed"]
+            turn_id = stream.turn_id
+            _decide(service, stream, item, "approve")
+            events = [event async for event in events]
+            assert events[-1].type == "turn.failed"
             assert str(directory) in events[-1].data["message"]
             assert set(events[-1].data) == {"turn_id", "message"}
             assert not calls and not app._memory_worker.jobs.pending_sources()
@@ -1144,7 +1119,7 @@ def test_abandoned_executor_is_not_replayed_after_sqlite_restart(monkeypatch, tm
     character = Character(id="test", name="test", system_prompt="test", reply_language="zh")
     with open_human_chat_application(settings, character=character) as before:
         session = before.create_session()
-        list(before.stream_turn(session.id, "first", control=RunControl()))
+        list(before.stream_turn(session.id, "first", control=RunControl(), interactions=Mock(spec=TurnInteractions)))
         source = new_source("abandoned", user_id=settings.memory_user_id, session_id=session.id)
         config = application_module._graph_config(session.thread_id)
         list(before._graph.stream(
@@ -1176,7 +1151,7 @@ def test_cancelled_tool_review_does_not_return_from_checkpoint(monkeypatch, tmp_
     stub_embeddings(monkeypatch)
     monkeypatch.setattr(
         graph_module, "create_chat_model",
-        lambda settings: FakeChatModel([discover(), AIMessage(content="", tool_calls=[
+        lambda settings: FakeChatModel([AIMessage(content="", tool_calls=[
             {"name": "lookup_context", "args": {"value": "test"}, "id": "protected-1", "type": "tool_call"}])]),
     )
     registry = ToolRegistry([RegisteredTool(tool=lookup_context, source="test", policy=ToolPolicy())])
@@ -1195,123 +1170,17 @@ def test_cancelled_tool_review_does_not_return_from_checkpoint(monkeypatch, tmp_
             service = ConversationService(application)
             session = application.create_session()
             stream = await service.start_turn(session.id, "question")
-            events = [event async for event in service.iter_events(stream)]
-            assert events[-1].type == "review.required" and events[-1].data["kind"] == "tool"
-            assert await service.cancel_turn(stream.turn_id) == "cancelled"
+            events = service.iter_events(stream)
+            item, = await _items(events)
+            assert item["kind"] == "tool"
+            assert await service.cancel_turn(stream.turn_id) == "cancelling"
+            assert [e.type async for e in events][-1] == "turn.cancelled"
             assert application.recover_session_review(session) is None
             assert application._memory_worker.jobs.pending_sources() == []
             assert not application._memory.retriever.has_documents()
             assert application.get_session_with_messages(session.id)[1] == []
             fresh_service = ConversationService(application)
             assert await fresh_service.get_session_turn(session.id) is None
-            await service.shutdown()
-
-    asyncio.run(run())
-
-
-def test_project_tools_exclude_active_environment_file(monkeypatch, tmp_path):
-    from human_chat.local_tools import project_files
-
-    root = tmp_path / "project"
-    root.mkdir()
-    active = root / "active.env"
-    active.write_text("needle=private-sentinel", encoding="utf-8")
-    (root / "notes.txt").write_text("needle=public", encoding="utf-8")
-    monkeypatch.setattr(project_files, "PROJECT_ROOT", root)
-    settings = isolated_settings(tmp_path)
-    settings._dotenv_path = active
-    settings.react_tool_call_limit = 4  # Tool discovery plus the three project file tools.
-    stub_embeddings(monkeypatch)
-    calls = AIMessage(content="", tool_calls=[
-        {"id": "read", "name": "read_project_file", "args": {"path": "active.env"}},
-        {"id": "search", "name": "search_project_text", "args": {"query": "needle"}},
-        {"id": "list", "name": "list_project_files", "args": {}},
-    ])
-    model = FakeChatModel([discover(), calls, AIMessage(content="done")])
-    monkeypatch.setattr(graph_module, "create_chat_model", lambda _: model)
-    character = Character(id="test", name="test", system_prompt="test", reply_language="zh")
-    with open_human_chat_application(settings, character=character) as app:
-        session = app.create_session()
-        list(app.stream_turn(session.id, "project", control=RunControl()))
-    results = {m.tool_call_id: m.content for m in model.calls[-1] if isinstance(m, ToolMessage)}
-    assert "private-sentinel" not in results["read"] and "不允许" in results["read"]
-    assert results["search"] == "notes.txt:1: needle=public"
-    assert results["list"] == "notes.txt"
-
-
-@pytest.mark.parametrize(
-    ("decision", "expected_calls"),
-    [("approve", 1), ("reject", 0)],
-)
-def test_protected_tool_uses_official_review_resume_protocol(
-    monkeypatch,
-    tmp_path,
-    decision,
-    expected_calls,
-):
-    calls = []
-    stub_embeddings(monkeypatch)
-
-    @tool("protected_lookup")
-    def protected_lookup(value: str) -> str:
-        """Return protected test context."""
-
-        calls.append(value)
-        return f"protected:{value}"
-
-    model = FakeChatModel([discover(),
-        AIMessage(content="", tool_calls=[{
-            "name": "protected_lookup",
-            "args": {"value": "test"},
-            "id": f"protected-{decision}",
-            "type": "tool_call",
-        }]),
-        AIMessage(content=f"{decision} reply"),
-    ])
-    monkeypatch.setattr(graph_module, "create_chat_model", lambda settings: model)
-    registry = ToolRegistry([
-        RegisteredTool(
-            tool=protected_lookup,
-            source="test",
-            policy=ToolPolicy(),
-        )
-    ])
-    monkeypatch.setattr(
-        application_module,
-        "open_tool_registry",
-        lambda settings: nullcontext(registry),
-    )
-    settings = Settings(
-        openai_api_key="validation-placeholder",
-        session_dir=tmp_path / "sessions",
-        memory_path=tmp_path / "memory.sqlite",
-        checkpoint_path=tmp_path / "checkpoint.sqlite",
-        memory_extraction_enabled=False,
-        memory_semantic_enabled=False,
-    )
-
-    async def run():
-        with open_human_chat_application(settings) as application:
-            service = ConversationService(application)
-            session = application.create_session()
-            stream = await service.start_turn(session.id, "question")
-            events = [event async for event in service.iter_events(stream)]
-            review = next(event for event in events if event.type == "review.required")
-            assert review.data["kind"] == "tool"
-            assert review.data["items"][0]["title"] == "protected_lookup"
-
-            resumed = await service.resume_turn(
-                stream.turn_id,
-                decision=ReviewDecisionRequest(decision=decision),
-            )
-            resumed_events = [
-                event async for event in service.iter_events(resumed)
-            ]
-            assert resumed_events[-1].type == "turn.completed"
-            assert application.get_session_with_messages(session.id)[1][-1].content == (
-                f"{decision} reply"
-            )
-            assert len(calls) == expected_calls
             await service.shutdown()
 
     asyncio.run(run())
@@ -1333,7 +1202,7 @@ def test_successive_item_reviews_and_ephemeral_bilingual_reply(monkeypatch, tmp_
             for v in values
         ])
 
-    model = FakeChatModel([discover(), batch("first", "second"), batch("third"), AIMessage(content="完成"),
+    model = FakeChatModel([batch("first", "second"), batch("third"), AIMessage(content="完成"),
                            AIMessage(content="完了しました")])
     character = Character(id="fixture", name="test", system_prompt="test", reply_language="zh",
                           tts=CharacterTtsConfig(ref_audio_path="unused", prompt_text="unused",
@@ -1351,27 +1220,23 @@ def test_successive_item_reviews_and_ephemeral_bilingual_reply(monkeypatch, tmp_
             service = ConversationService(app)
             session = app.create_session()
             stream = await service.start_turn(session.id, "question")
-            events = [e async for e in service.iter_events(stream)]
-            first, second = [it["id"] for it in events[-1].data["items"]]
-            recovered = await ConversationService(app).get_session_turn(session.id)
-            assert [it["id"] for it in recovered.review["items"]] == [first, second]
-            for ids in ([first], [first, first], [first, "unknown"], [first, second, "extra"]):
-                with pytest.raises(ReviewDecisionError):
-                    await service.resume_turn(stream.turn_id, decision=ItemizedReviewRequest(
-                        items=[{"id": item, "decision": "approve"} for item in ids]))
+            events = service.iter_events(stream)
+            first, second = sorted(await _items(events, 2), key=lambda it: str(it["details"]))
             assert not calls
-            resumed = await service.resume_turn(stream.turn_id, decision=ItemizedReviewRequest(items=[
-                {"id": second, "decision": "approve"}, {"id": first, "decision": "reject"}]))
-            events = [e async for e in service.iter_events(resumed)]
-            third = events[-1].data["items"][0]["id"]
-            assert third not in (first, second)
-            assert calls == ["second"]
             with pytest.raises(ReviewDecisionError):
-                await service.resume_turn(stream.turn_id, decision=ItemizedReviewRequest(
-                    items=[{"id": first, "decision": "approve"}]))
-            resumed = await service.resume_turn(stream.turn_id, decision=ItemizedReviewRequest(
-                items=[{"id": third, "decision": "reject"}]))
-            events = [e async for e in service.iter_events(resumed)]
+                _decide(service, stream, first, "respond", message="not an approval")
+            _decide(service, stream, second, "approve")
+            with pytest.raises(ReviewNotPending):
+                _decide(service, stream, second, "approve")
+            assert await _items(events) == [first]
+            _decide(service, stream, first, "reject")
+            third, = await _items(events)
+            assert third["item_id"] not in {first["item_id"], second["item_id"]}
+            assert calls == ["second"]
+            with pytest.raises(ReviewNotPending):
+                _decide(service, stream, first, "approve")
+            _decide(service, stream, third, "reject")
+            events = [e async for e in events]
             completion = next(e.data for e in events if e.type == "message.completed")
             assert events[-1].type == "turn.completed"
             assert calls == ["second"]
@@ -1389,73 +1254,8 @@ def test_successive_item_reviews_and_ephemeral_bilingual_reply(monkeypatch, tmp_
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("mode", ["react", "plan_execute"])
-def test_discovery_limit_survives_approval_but_resets_for_next_scope(monkeypatch, tmp_path, mode):
-    executed = []
-
-    @tool
-    def record(value: str) -> str:
-        """Record a test value."""
-        executed.append(value)
-        return value
-
-    def batch(*ids):
-        return AIMessage(content="", tool_calls=[{"name": "record", "args": {"value": i}, "id": i} for i in ids])
-
-    step = {"instruction": "record", "success_criteria": "recorded", "review_after": False}
-    react = mode == "react"
-    decision = {"outcome": "resolved", "resolved_request": "test", "execution_mode": mode}
-    planned = [decision, {"queries": ["record"]}, {"steps": [
-        {**step, "suggested_tool_names": ["record"]}, step]}, {"outcome": "continue"}]
-    done = AIMessage(content="", tool_calls=[{"name": "StepResultSubmission", "id": "done",
-                     "args": {"status": "completed", "result": "found"}}])
-    model = FakeChatModel(
-        [discover(), batch("A", "B"), batch("C"), AIMessage(content="end"),
-         discover(call_id="s2"), batch("D"), AIMessage(content="end2")] if react else
-        [batch("A"), batch("B"), discover(), done, AIMessage(content="summary")],
-        [decision, decision] if react else planned)
-    stub_embeddings(monkeypatch)
-    registry = ToolRegistry([RegisteredTool(record, "test", ToolPolicy())])
-    monkeypatch.setattr(graph_module, "create_chat_model", lambda s: model)
-    monkeypatch.setattr(application_module, "open_tool_registry", lambda s: nullcontext(registry))
-    monkeypatch.setattr(application_module, "load_character", lambda path: Character(
-        id="test", name="test", system_prompt="test", reply_language="zh"))
-    settings = Settings(openai_api_key="test", react_tool_call_limit=2, plan_step_tool_call_limit=1,
-                        session_dir=tmp_path/"sessions", memory_path=tmp_path/"memory.sqlite",
-                        checkpoint_path=tmp_path/"checkpoint.sqlite", memory_extraction_enabled=False,
-                        memory_semantic_enabled=False)
-
-    async def run():
-        with open_human_chat_application(settings) as app:
-            service = ConversationService(app)
-            session = app.create_session()
-            for turn in range(2 if react else 1):
-                stream = await service.start_turn(session.id, "test")
-                events = [e async for e in service.iter_events(stream)]
-                assert events[-1].type == "review.required"
-                assert len(events[-1].data["items"]) == 1
-                stream = await service.resume_turn(stream.turn_id, decision=ReviewDecisionRequest(decision="approve"))
-                events = [e async for e in service.iter_events(stream)]
-                assert events[-1].type == "turn.completed"
-            if react:
-                assert executed == ["A", "D"]
-                assert {m.tool_call_id: m.status for m in model.calls[3] if isinstance(m, ToolMessage)} == {
-                    "discover": "success", "A": "success", "B": "error", "C": "error"}
-                assert "record" not in model.visible_tools[4]
-            else:
-                assert executed == ["A"]
-                snapshot = app._read_session_snapshot(session)
-                assert [r["result"]["status"] if isinstance(r, dict) else r.result.status
-                        for r in snapshot.values["step_history"]] == ["failed", "completed"]
-                assert "record" in model.visible_tools[0] and "record" not in model.visible_tools[2]
-                assert "record" in model.visible_tools[3]
-            await service.shutdown()
-
-    asyncio.run(run())
-
-
 @pytest.mark.parametrize("mode,choice", [
-    ("plan_execute", "respond"), ("plan_execute", "stop"), ("react", "respond"), ("react", "stop"),
+    ("plan_execute", "respond"), ("plan_execute", "decline"), ("react", "respond"), ("react", "decline"),
 ])
 def test_ask_user_resumes_same_executor_once(monkeypatch, tmp_path, mode, choice):
     planned = mode == "plan_execute"
@@ -1506,29 +1306,16 @@ def test_ask_user_resumes_same_executor_once(monkeypatch, tmp_path, mode, choice
             service = ConversationService(application)
             session = application.create_session()
             stream = await service.start_turn(session.id, "获取名称后处理")
-            events = [event async for event in service.iter_events(stream)]
-            review = next(event for event in events if event.type == "review.required")
-            assert review.data == {
-                "turn_id": stream.turn_id,
-                "kind": "user_input",
-                "question": "请提供要使用的名称。",
-            }
-
-            resumed = await service.resume_turn(
-                stream.turn_id,
-                decision=ReviewDecisionRequest(
-                    decision=choice,
-                    message="HumanChat" if choice == "respond" else None,
-                ),
-            )
-            resumed_events = [
-                event async for event in service.iter_events(resumed)
-            ]
-            assert resumed_events[-1].type == "turn.completed"
+            events = service.iter_events(stream)
+            item, = await _items(events)
+            assert item["kind"] == "user_input" and item["question"] == "请提供要使用的名称。"
+            _decide(service, stream, item, choice, **({"message": "HumanChat"} if choice == "respond" else {}))
+            assert [event.type async for event in events][-1] == "turn.completed"
             snapshot = application._read_session_snapshot(session)
             feedback = model.calls[1][-1]
             assert feedback.tool_call_id == "ask-name"
-            assert feedback.status == ("success" if choice == "respond" else "error")
+            assert feedback.status == "success"
+            assert feedback.content == ("HumanChat" if choice == "respond" else "用户拒绝回答本次提问。")
             if planned:
                 assert len(snapshot.values["step_history"]) == 1
                 assert snapshot.values["plan_end_reason"] == ("planner_finished" if choice == "respond" else "blocked")

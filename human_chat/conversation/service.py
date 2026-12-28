@@ -4,32 +4,26 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-from typing import AsyncIterator
+from typing import TYPE_CHECKING, AsyncIterator
 from uuid import uuid4
 
 from langgraph.errors import GraphDrained
 from langgraph.runtime import RunControl
 
-from human_chat.application import HumanChatApplication
 from human_chat.conversation.interactions import TurnInteractions
 from human_chat.conversation.models import (
     STREAM_END,
     ConversationEvent,
     ConversationStream,
     ConversationTurn,
-    PendingReview,
-    ItemizedReviewRequest,
     ReviewDecisionRequest,
-    ReviewDecisionError,
     ReviewNotPending,
     SessionBusyError,
     SessionNotFoundError,
     TurnNotFoundError,
-    ToolReview,
     TurnSnapshot,
     TurnStateError,
     TurnStatus,
-    UserInputReview,
 )
 from human_chat.conversation.protocol import (
     create_pending_review,
@@ -39,7 +33,9 @@ from human_chat.conversation.protocol import (
 from human_chat.logging_config import get_logger
 from human_chat.session_models import SessionRecord, now_local
 from human_chat.session_workspace import WorkspaceError
-from human_chat.tool_review import LEGACY_SOURCE_REASON, TOOL_UNAVAILABLE
+
+if TYPE_CHECKING:
+    from human_chat.application import HumanChatApplication
 
 
 logger = get_logger(__name__)
@@ -105,7 +101,7 @@ class ConversationService:
         self,
         turn_id: str,
         *,
-        decision: ReviewDecisionRequest | ItemizedReviewRequest,
+        decision: ReviewDecisionRequest,
     ) -> ConversationStream:
         async with self._lock:
             turn = self._require_turn(turn_id)
@@ -113,75 +109,17 @@ class ConversationService:
                 raise TurnStateError("服务正在关闭，不能继续对话。")
             if turn.status != TurnStatus.AWAITING_REVIEW or turn.pending_review is None:
                 raise TurnStateError("该对话当前不在等待确认。")
-            resume_value = self._resume_value(turn.pending_review, decision, self._availability(turn.pending_review))
+            if decision.decision == "respond":
+                reply = {"type": "respond", "message": decision.message}
+            else:
+                reply = {"type": "reject", "message": "用户选择不提供该信息并停止当前步骤。"}
             turn.status = TurnStatus.RUNNING
             turn.pending_review = None
             return self._start_phase(
                 turn,
-                graph_input=resume_value,
+                graph_input={"decisions": [reply]},
                 is_resume=True,
             )
-
-    @staticmethod
-    def _resume_value(pending_review: PendingReview, request: ReviewDecisionRequest | ItemizedReviewRequest,
-                      availability: dict[str, str]) -> dict:
-        if isinstance(request, ItemizedReviewRequest) and not isinstance(pending_review, ToolReview):
-            raise ReviewDecisionError("逐项决定只适用于工具确认。")
-        if isinstance(pending_review, ToolReview):
-            ids = [item.id for item in pending_review.items]
-            rejection = "用户拒绝执行该工具调用，不要重试同一操作。"
-            if isinstance(request, ItemizedReviewRequest):
-                choices = {item.id: item.decision for item in request.items}
-                if len(request.items) != len(ids) or len(choices) != len(ids) or choices.keys() != set(ids):
-                    raise ReviewDecisionError("逐项决定与当前待审工具不匹配。")
-                decisions = [choices[item_id] for item_id in ids]
-            else:
-                if request.decision not in {"approve", "reject"}:
-                    raise ReviewDecisionError("工具确认只支持批准或拒绝。")
-                decisions = [request.decision] * len(ids)
-                rejection = request.message or rejection
-            results = []
-            for item, choice in zip(pending_review.items, decisions, strict=True):
-                status = availability[item.id]
-                if choice == "unavailable" and status != "unavailable":
-                    raise ReviewDecisionError("该工具尚未确定为不可用。")
-                if status == "recovering" and choice == "approve":
-                    raise ReviewDecisionError("原工具正在恢复，可拒绝但暂不能同意。")
-                if status == "unavailable" and choice == "approve":
-                    raise ReviewDecisionError("原工具不可用，不能批准该调用。")
-                if item.source is None:
-                    results.append({"type": "reject", "message": TOOL_UNAVAILABLE + LEGACY_SOURCE_REASON})
-                elif choice == "unavailable":
-                    results.append({"type": "reject", "message": TOOL_UNAVAILABLE})
-                else:
-                    results.append({"type": "approve"} if choice == "approve" else
-                                   {"type": "reject", "message": rejection})
-            return {"decisions": results}
-
-        if isinstance(pending_review, UserInputReview):
-            decision = request.decision
-            if decision == "respond":
-                return {
-                    "decisions": [{"type": "respond", "message": request.message}]
-                }
-            if decision == "stop":
-                return {
-                    "decisions": [{
-                        "type": "reject",
-                        "message": "用户选择不提供该信息并停止当前步骤。",
-                    }]
-                }
-            raise ReviewDecisionError("用户输入请求只支持回答或停止。")
-
-        raise ReviewDecisionError("无法识别确认请求。")
-
-    def _availability(self, review: PendingReview) -> dict[str, str]:
-        if not isinstance(review, ToolReview):
-            return {}
-        return {
-            item.id: self._application.tool_availability(item.name, item.source) if item.source else "unavailable"
-            for item in review.items
-        }
 
     async def cancel_turn(self, turn_id: str) -> TurnStatus:
         async with self._lock:
@@ -218,7 +156,7 @@ class ConversationService:
 
     def _snapshot(self, turn: ConversationTurn) -> TurnSnapshot:
         review = turn.pending_review
-        payload = public_review(review, self._availability(review)) if review else None
+        payload = public_review(review) if review else None
         return TurnSnapshot(
             id=turn.id,
             session_id=turn.session_id,
@@ -301,6 +239,7 @@ class ConversationService:
                 graph_input=graph_input,
                 is_resume=is_resume,
                 control=control,
+                interactions=turn.interactions,
             ),
             name=f"human-chat-turn-{turn.id}",
         )
@@ -314,6 +253,7 @@ class ConversationService:
         graph_input: str | dict,
         is_resume: bool,
         control: RunControl,
+        interactions: TurnInteractions,
     ) -> None:
         queue.put_nowait(
             ConversationEvent(
@@ -331,6 +271,7 @@ class ConversationService:
                 graph_input,
                 is_resume,
                 control,
+                interactions,
             )
         except WorkspaceError as exc:
             if is_resume:
@@ -374,6 +315,7 @@ class ConversationService:
         graph_input: str | dict,
         is_resume: bool,
         control: RunControl,
+        interactions: TurnInteractions,
     ):
         def emit(event: ConversationEvent) -> None:
             loop.call_soon_threadsafe(queue.put_nowait, event)
@@ -383,12 +325,14 @@ class ConversationService:
                 turn.session_id,
                 graph_input,
                 control=control,
+                interactions=interactions,
             )
             if is_resume
             else self._application.stream_turn(
                 turn.session_id,
                 graph_input,
                 control=control,
+                interactions=interactions,
             )
         )
         # Keep draining the graph on cancellation without publishing further events.

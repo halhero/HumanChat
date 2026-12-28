@@ -16,28 +16,10 @@ export interface SessionDetail extends SessionSummary {
   messages: ChatMessage[];
 }
 
-export interface ReviewItem {
-  id: string;
-  title: string;
-  description?: string;
-  details?: Record<string, unknown>;
-  availability?: "ready" | "recovering" | "unavailable";
-  unavailable_reason?: string;
-}
-
-export interface ToolReviewRequest {
-  kind: "tool";
-  title: string;
-  description: string;
-  items: ReviewItem[];
-}
-
-export interface UserInputReviewRequest {
+export interface ReviewRequest {
   kind: "user_input";
   question: string;
 }
-
-export type ReviewRequest = ToolReviewRequest | UserInputReviewRequest;
 
 export type PendingItem =
   | { item_id: string; kind: "tool"; title: string; details: { label: string; value: string }[] }
@@ -53,15 +35,7 @@ export type ItemDecision =
   | { decision: "approve" | "reject" | "decline" }
   | { decision: "respond"; message: string };
 
-export type ToolItemDecision = { id: string; decision: "approve" | "reject" | "unavailable" };
-export type ReviewDecision = { items: ToolItemDecision[] } | {
-  decision:
-    | "approve"
-    | "reject"
-    | "respond"
-    | "stop";
-  message?: string;
-};
+export type ReviewDecision = { decision: "respond"; message: string } | { decision: "stop" };
 
 export type TurnStatus =
   | "running"

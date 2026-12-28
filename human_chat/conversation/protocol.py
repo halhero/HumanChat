@@ -5,13 +5,9 @@ from typing import Any
 
 from human_chat.conversation.models import (
     ConversationEvent,
-    PendingReview,
-    PendingToolCall,
     ReviewDecisionError,
-    ToolReview,
     UserInputReview,
 )
-from human_chat.tool_review import LEGACY_SOURCE_REASON, redact_tool_arguments
 
 
 def _extract_interrupt_payloads(update: dict) -> list[Any]:
@@ -25,8 +21,7 @@ def _extract_interrupt_payloads(update: dict) -> list[Any]:
         if value is None and isinstance(item, dict):
             value = item.get("value", item)
         if isinstance(value, dict):
-            interrupt_id = item.get("id") if isinstance(item, dict) else item.id
-            payloads.append({**value, "interrupt_id": interrupt_id})
+            payloads.append(value)
         elif value is not None:
             raise ReviewDecisionError("无法识别确认请求。")
     return payloads
@@ -54,35 +49,17 @@ def _progress_event(
     )
 
 
-def create_pending_review(payload: Any) -> PendingReview:
-    if not isinstance(payload, dict):
-        raise ReviewDecisionError("无法识别确认请求。")
-
-    action_requests = payload.get("action_requests")
-    if isinstance(action_requests, list) and action_requests:
-        if any(action.get("name") == "ask_user" for action in action_requests):
-            if len(action_requests) != 1 or action_requests[0].get("name") != "ask_user":
-                raise ReviewDecisionError("不支持同时请求用户输入和普通工具。")
-            return UserInputReview(action_requests[0].get("args", {}).get("question", ""))
-
-        items = []
-        for index, action in enumerate(action_requests):
-            source = action.get("source")
-            items.append(PendingToolCall(
-                id=f"{payload['interrupt_id']}:{index}",
-                name=action["name"],
-                source=source if isinstance(source, str) and source.strip() else None,
-                details=redact_tool_arguments(action["args"]),
-            ))
-        return ToolReview(tuple(items))
-
+def create_pending_review(payload: dict) -> UserInputReview:
+    actions = payload.get("action_requests", [])
+    if len(actions) == 1 and actions[0].get("name") == "ask_user":
+        return UserInputReview(actions[0]["args"]["question"])
     raise ReviewDecisionError("暂不支持这种确认请求。")
 
 
 def relay_graph_events(
     stream: Iterable[tuple[str, Any]],
     emit: Callable[[ConversationEvent], None],
-) -> PendingReview | None:
+) -> UserInputReview | None:
     """Translate one execution phase. A pending review pauses, not completes, the turn."""
     review = None
     speech_text = None
@@ -119,24 +96,6 @@ def relay_graph_events(
                 )
     return review
 
-def public_tool_item(item: PendingToolCall, availability: str | None = None) -> dict:
-    data = {
-        "id": item.id, "title": item.name,
-        "description": ("实际行为由第三方工具决定。" if item.source and item.source.startswith("mcp:")
-                        else "请确认本次工具调用及其参数。"),
-        "details": item.details,
-    }
-    if item.source is None:
-        data.update(availability="unavailable", unavailable_reason=LEGACY_SOURCE_REASON)
-    elif availability is not None:
-        data["availability"] = availability
-    return data
 
-
-def public_review(review: PendingReview, availability: dict[str, str] | None = None) -> dict:
-    if isinstance(review, UserInputReview):
-        return {"kind": "user_input", "question": review.question}
-    items = [public_tool_item(item, availability[item.id] if availability is not None else None)
-             for item in review.items]
-    return {"kind": "tool", "title": "确认外部操作",
-            "description": "此操作可能影响外部数据，请确认后继续。", "items": items}
+def public_review(review: UserInputReview) -> dict:
+    return {"kind": "user_input", "question": review.question}

@@ -3,8 +3,6 @@
 import json
 from types import SimpleNamespace
 
-from langchain_core.messages import AIMessage
-
 import human_chat.application as application_module
 from human_chat.agent.request_understanding import TriageDecision
 
@@ -51,10 +49,6 @@ class FakeChatModel:
                 raise AssertionError("unexpected structured model call")
 
         return StructuredModel()
-
-
-def discover(query="lookup", call_id="discover"):
-    return AIMessage(content="", tool_calls=[{"name": "search_tools", "id": call_id, "args": {"query": query}}])
 
 
 def stub_embeddings(monkeypatch):

@@ -1,7 +1,5 @@
 """Model instructions for planning, executing a step, replanning and summarizing."""
 
-from human_chat.tool_discovery import DISCOVERY_PROMPT
-
 
 CREATE_PLAN_PROMPT = """
 你是 HumanChat 的任务规划器。你的职责是把完整目标转换为可顺序执行的最小计划，不调用工具，也不直接回答用户。
@@ -44,14 +42,14 @@ PLAN_STEP_PROMPT = """
 1. 只处理 current_step，不擅自执行后续步骤。
 2. completed_step_records 和 memory_context 只能作为事实依据，不得声称其中没有提供的结果。
 3. 工具调用成功只证明调用完成，不等于步骤完成；必须对照 success_criteria 判断。
-4. 缺少只能由用户提供且完成本步骤必需的信息时，调用 ask_user(question)，且同一模型轮次不请求无关工具。
+4. 缺少只能由用户提供且完成本步骤必需的信息时，调用 ask_user(question)，可以同时发起相互独立的操作；有依赖或争用同一目标时依次进行。
 5. ask_user 获得回答后继续执行同一个 current_step，不把用户回答本身直接当作完成结果。
-6. ask_user 被用户停止时，系统会把该结果转换为 reject；此时不要再次询问，提交 blocked，并在 result 中说明缺失的必要信息。
+6. 用户拒答或超时后不要重复追问；仅在没有可行替代方案且无法继续时提交 blocked。
 7. 工具失败时可以在本次工具额度内更换可行方法；最终未达标则提交 failed，不得伪造完成。
 8. result 记录实际事实、可复用产物或关键字段；未满足验证标准要写明原因并提交 failed，不包含内部推理、完整工具消息和冗长日志。
 9. 没有满足成功标准的证据时不得提交 completed。
 10. 最终只输出符合 schema 的 StepResultSubmission。
-""".strip() + "\n以下规则仅适用于当前步骤：\n" + DISCOVERY_PROMPT
+""".strip()
 
 
 REPLAN_PROMPT = """

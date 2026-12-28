@@ -1,300 +1,275 @@
-from contextlib import nullcontext
+"""Formal turn lifecycle: live per-item decisions vs durable graph interrupts."""
+
 import asyncio
-import json
+from contextlib import nullcontext
 from threading import Event
-from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import tool
+from langgraph.types import interrupt
 
-import human_chat.application as application_module
-import human_chat.agent.graph as graph_module
-import human_chat.mcp_provider as mcp
-import human_chat.tool_resources as tool_resources
+import human_chat.application as application
+import human_chat.agent.graph as graph
 from human_chat.api.app import create_api
+from human_chat.character import Character
+from human_chat.conversation import ConversationService
+from human_chat.conversation.models import ReviewNotPending, TurnNotFoundError
+from human_chat.sandbox import SandboxExecutor
+from human_chat.tool_registry import RegisteredTool, ToolRegistry
 from tests.application_settings import isolated_settings
-from human_chat.tool_registry import RegisteredTool, ToolPolicy, ToolRegistry
-from tests.model_fakes import FakeChatModel, discover, stub_embeddings
+from tests.model_fakes import FakeChatModel, stub_embeddings
+from tests.test_execution_calls import _call
 
 
-def test_http_live_review_preserves_tool_only_contract(monkeypatch, tmp_path):
+CHARACTER = Character(id="fixture", name="fixture", system_prompt="test", reply_language="zh")
+
+
+@pytest.mark.parametrize("mode", ["react", "plan_execute"])
+def test_formal_executor_progresses_while_question_is_pending(monkeypatch, tmp_path, mode):
+    starts = []
+    read, written = Event(), Event()
+
+    def execute(self, name, args, policy, work_dir):
+        assert "purpose" not in args
+        starts.append((name, args["path"]))
+        (read if name == "read" else written).set()
+        return name
+
+    monkeypatch.setattr(SandboxExecutor, "execute", execute)
+    monkeypatch.setattr(SandboxExecutor, "select_powershell", lambda *_: None)
+    stub_embeddings(monkeypatch)
+    calls = [
+        _call("a", "read", path="source", purpose="input"),
+        _call("b", "write", path="target", content="ok", purpose="output"),
+        _call("c", "ask_user", question="目标目录？"),
+        _call("d", "write", path="invalid", purpose="missing content"),
+    ]
+    plan = mode == "plan_execute"
+    steps = {"steps": [{"instruction": "check", "success_criteria": "done", "review_after": False}]}
+    done = AIMessage(content="", tool_calls=[_call("done", "StepResultSubmission", status="completed", result="ok")])
+    model = FakeChatModel(
+        [AIMessage(content="", tool_calls=calls), *([done] if plan else []), AIMessage(content="end")],
+        [{"outcome": "resolved", "resolved_request": "check", "execution_mode": mode},
+         *([steps, {"outcome": "finish"}] if plan else [])],
+    )
+    monkeypatch.setattr(graph, "create_chat_model", lambda _: model)
+    settings = isolated_settings(tmp_path)
+    settings.react_tool_call_limit = settings.plan_step_tool_call_limit = 4
+
+    async def run():
+        with application.open_human_chat_application(settings, character=CHARACTER) as app:
+            service = ConversationService(app)
+            session = app.create_session()
+            stream = await service.start_turn(session.id, "check")
+            events = []
+            snapshots = []
+            try:
+                async with asyncio.timeout(12):
+                    async for event in service.iter_events(stream):
+                        events.append(event.type)
+                        if event.type != "review.updated":
+                            continue
+                        assert event.data["turn_id"] == stream.turn_id
+                        items = event.data["items"]
+                        snapshots.append(len(items))
+                        if len(items) == 2:
+                            assert await asyncio.to_thread(read.wait, 3)
+                            assert [name for name, _ in starts] == ["read"]
+                            assert {item["kind"] for item in items} == {"tool", "user_input"}
+                            item = next(i for i in items if i["kind"] == "tool")
+                            service.submit_review(stream.turn_id, item["item_id"], {"decision": "approve"})
+                            with pytest.raises(ReviewNotPending):
+                                service.submit_review(stream.turn_id, item["item_id"], {"decision": "approve"})
+                        if snapshots == [1, 2, 1]:
+                            assert await asyncio.to_thread(written.wait, 3)
+                            assert [name for name, _ in starts] == ["read", "write"]
+                            assert len(model.calls) == 1 and items[0]["kind"] == "user_input"
+                            service.submit_review(stream.turn_id, items[0]["item_id"],
+                                                  {"decision": "respond", "message": "目录甲"})
+            finally:
+                await service.shutdown()
+            assert snapshots == [1, 2, 1, 0]
+            assert events.count("turn.started") == events.count("message.completed") == 1
+            assert events[-1] == "turn.completed" and not {"turn.resumed", "review.required"}.intersection(events)
+            assert len(model.calls) == (3 if plan else 2)
+            assert set(model.visible_tools[0]) == {"ask_user", "read", "write", "edit"} | (
+                {"StepResultSubmission"} if plan else set())
+            assert [name for name, _ in starts] == ["read", "write"]
+            replies = [m for m in model.calls[1] if isinstance(m, ToolMessage)]
+            assert len(replies) == 4
+            assert {m.tool_call_id: m.status for m in replies} == dict(a="success", b="success", c="success", d="error")
+            assert not app._read_session_snapshot(session).interrupts
+            assert [m.content for m in app.get_session_with_messages(session.id)[1]] == ["check", "end"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("decision", ["approve", "reject", "timeout", "replace", "missing"])
+def test_live_mcp_checks_identity_redaction_and_expiry(monkeypatch, tmp_path, decision):
     calls = []
 
     @tool
-    def protected_action(value: str) -> str:
-        """Execute an isolated test action."""
+    def action(api_key: str) -> str:
+        """Controlled operation."""
+        calls.append(api_key)
+        return "done"
+
+    stub_embeddings(monkeypatch)
+    registry = ToolRegistry([RegisteredTool(action, "mcp:original", execution_mode="mcp_remote")])
+    monkeypatch.setattr(application, "open_tool_registry", lambda _: nullcontext(registry))
+    model = FakeChatModel([AIMessage(content="", tool_calls=[_call("controlled", "action", api_key="fixture-secret")]),
+                           AIMessage(content="done")])
+    monkeypatch.setattr(graph, "create_chat_model", lambda _: model)
+
+    async def run():
+        with application.open_human_chat_application(isolated_settings(tmp_path), character=CHARACTER) as app:
+            service = ConversationService(app)
+            session = app.create_session()
+            stream = await service.start_turn(session.id, "test")
+            try:
+                async with asyncio.timeout(10):
+                    async for event in service.iter_events(stream):
+                        if event.type != "review.updated" or not event.data["items"]:
+                            continue
+                        item, = event.data["items"]
+                        assert "fixture-secret" not in repr(item) and "[REDACTED]" in repr(item)
+                        assert not calls
+                        if decision == "replace":
+                            registry._by_name["action"] = RegisteredTool(action, "mcp:other", execution_mode="mcp_remote")
+                        if decision == "missing":
+                            del registry._by_name["action"]
+                        payload = {"decision": "reject" if decision == "reject" else "approve"}
+                        if decision == "timeout":
+                            loop = asyncio.get_running_loop()
+                            late = loop.time() + 301
+                            with monkeypatch.context() as clock:
+                                clock.setattr(loop, "time", lambda: late)
+                                with pytest.raises(ReviewNotPending):
+                                    service.submit_review(stream.turn_id, item["item_id"], payload)
+                        else:
+                            service.submit_review(stream.turn_id, item["item_id"], payload)
+            finally:
+                await service.shutdown()
+            assert event.type == "turn.completed"
+            reply = model.calls[-1][-1]
+            assert reply.tool_call_id == "controlled"
+            assert calls == (["fixture-secret"] if decision == "approve" else [])
+            assert reply.status == ("success" if decision == "approve" else "error")
+            if decision in {"replace", "missing"}:
+                assert "不可用" in reply.content
+            if decision == "timeout":
+                assert "超时" in reply.content
+
+    asyncio.run(run())
+
+
+def test_restart_discards_legacy_executor_interrupt_and_new_call_needs_approval(monkeypatch, tmp_path):
+    calls = []
+
+    @tool
+    def record(value: str) -> str:
+        """Record a synthetic request."""
         calls.append(value)
         return "done"
 
-    registry = ToolRegistry([RegisteredTool(protected_action, "isolated", ToolPolicy())])
-    monkeypatch.setattr(application_module, "open_tool_registry", lambda settings: nullcontext(registry))
+    def registry(_):
+        return nullcontext(ToolRegistry([
+            RegisteredTool(record.model_copy(update={"name": name}), "mcp:docs", execution_mode="mcp_stdio")
+            for name in ("docs_a", "docs_b")
+        ]))
+
     stub_embeddings(monkeypatch)
-    model = FakeChatModel([discover("执行验证操作"), AIMessage(content="", tool_calls=[{"name": "protected_action", "args": {"value": "synthetic"},
-        "id": "protected-call", "type": "tool_call"}]), AIMessage(content="已完成")])
-    monkeypatch.setattr(graph_module, "create_chat_model", lambda settings: model)
+    monkeypatch.setattr(application, "open_tool_registry", registry)
+    model = FakeChatModel([AIMessage(content="", tool_calls=[_call("fresh", "docs_b", value="fresh")]),
+                           AIMessage(content="done")])
+    monkeypatch.setattr(graph, "create_chat_model", lambda _: model)
     settings = isolated_settings(tmp_path)
-    with TestClient(create_api(settings, env_path=tmp_path / ".env"), base_url="http://localhost", client=("127.0.0.1", 5000)) as client:
-        assert client.post("/api/v1/settings/start").is_success
-        assert client.get("/api/v1/health").status_code == 200
-        remote = TestClient(client.app, client=("192.0.2.42", 5010))
+
+    def legacy(state):
+        if state.question == "hello":
+            return {"assistant_text": "history"}
+        interrupt({"action_requests": [{"name": "docs_a", "source": "mcp:docs", "args": {"value": "old-a"}}]})
+        calls.extend(["old-a", "old-b"])
+        raise AssertionError("legacy batch replayed")
+
+    async def run():
+        with monkeypatch.context() as patch:
+            patch.setattr(graph, "build_react_node", lambda *_: legacy)
+            with application.open_human_chat_application(settings, character=CHARACTER) as app:
+                service = ConversationService(app)
+                session = app.create_session()
+                stream = await service.start_turn(session.id, "hello")
+                assert [e.type async for e in service.iter_events(stream)][-1] == "turn.completed"
+                # Seed an actual SQLite executor checkpoint, without routing it through the new HTTP protocol.
+                from human_chat.messages import new_source
+                source = new_source("old", session_id=session.id, user_id=settings.memory_user_id)
+                config = application._graph_config(session.thread_id)
+                app._graph.invoke({"question": "old", "input_source": source.model_dump(mode="json")}, config)
+                assert app._graph.get_state(config).interrupts
+        with application.open_human_chat_application(settings, character=CHARACTER) as app:
+            service = ConversationService(app)
+            assert all(app._tool_registry.get_registration(n).source == "mcp:docs" for n in ("docs_a", "docs_b"))
+            assert app._graph.get_state(config).interrupts
+            assert await service.get_session_turn(session.id) is None
+            with pytest.raises(TurnNotFoundError):
+                service.submit_review("old", "old-a", {"decision": "approve"})
+            assert [m.content for m in app.get_session_with_messages(session.id)[1]] == ["hello", "history"]
+            assert not calls and not app._graph.get_state(config).next
+            stream = await service.start_turn(session.id, "fresh")
+            async for event in service.iter_events(stream):
+                if event.type == "review.updated" and event.data["items"]:
+                    assert not calls
+                    item, = event.data["items"]
+                    service.submit_review(stream.turn_id, item["item_id"], {"decision": "approve"})
+            assert event.type == "turn.completed" and calls == ["fresh"]
+
+    asyncio.run(run())
+
+
+def test_http_graph_interrupt_survives_restart_without_business_approval(monkeypatch, tmp_path):
+    stub_embeddings(monkeypatch)
+    model = FakeChatModel([AIMessage(content="已完成")])
+    monkeypatch.setattr(graph, "create_chat_model", lambda _: model)
+    responses = []
+    build = application.MemoryContextBuilder.build
+
+    def pause(self, *args):
+        reply = interrupt({"action_requests": [{"name": "ask_user", "args": {"question": "图中断"}}]})
+        responses.append(reply)
+        return build(self, *args)
+
+    monkeypatch.setattr(application.MemoryContextBuilder, "build", pause)
+    settings = isolated_settings(tmp_path)
+
+    def client():
+        return TestClient(create_api(settings, env_path=tmp_path / ".env"),
+                          base_url="http://localhost", client=("127.0.0.1", 5000))
+
+    with client() as http:
+        assert http.post("/api/v1/settings/start").is_success
+        assert http.get("/api/v1/health").is_success
+        remote = TestClient(http.app, client=("192.0.2.42", 5010))
         try:
             assert remote.get("/api/v1/settings").status_code == 403
             assert remote.get("/api/v1/health").is_success
             assert remote.get("/api/v1/sessions").is_success
         finally:
             remote.close()
-        session_id = client.post("/api/v1/sessions").json()["id"]
-        response = client.post(f"/api/v1/sessions/{session_id}/turns", json={"message": "执行验证操作"})
-        assert "review.required" in response.text and "turn.completed" not in response.text
-        assert calls == []
-        pending = client.get(f"/api/v1/sessions/{session_id}/turn").json()
-        assert pending["status"] == "awaiting_review" and pending["review"]["kind"] == "tool"
-        turn_id = pending["id"]
-        assert client.post(f"/api/v1/turns/{turn_id}/decision",
-            json={"decision": "approve", "selected_item_ids": ["memory-0"]}).status_code == 422
-        response = client.post(f"/api/v1/turns/{turn_id}/decision", json={"decision": "approve"})
-        assert response.status_code == 200 and "message.completed" in response.text and "turn.completed" in response.text
-        assert "memory.saved" not in response.text and calls == ["synthetic"]
-        assert len(model.structured_calls) == 1
-        messages = client.get(f"/api/v1/sessions/{session_id}").json()["messages"]
-        assert [(message["role"], message["content"]) for message in messages] == [
-            ("user", "执行验证操作"),
-            ("assistant", "已完成"),
-        ]
-
-
-def _omit_sources(patch, *, mixed):
-    from human_chat.tool_review import _BoundToolReview
-
-    create = _BoundToolReview._create_action_and_config
-
-    def omit_source(self, call, config, state, runtime):
-        action, review = create(self, call, config, state, runtime)
-        if not mixed or call["name"] == "docs_search_files":
-            del action["source"]
-        return action, review
-
-    patch.setattr(_BoundToolReview, "_create_action_and_config", omit_source)
-
-
-@pytest.mark.parametrize("outcome", ["reject_loading", "approve_ready", "failed", "missing", "collision", "legacy", "mixed"])
-def test_live_mcp_review_rechecks_sources_before_execution(monkeypatch, tmp_path, outcome):
-    executed = []
-    def proxy(name, owner):
-        @tool(name)
-        def run(token: str) -> str:
-            """Perform a fixture action."""
-            executed.append((owner, token))
-            return owner
-        return run
-
-    sources = ("docs", "audit")
-    finished = {n: Event() for n in sources}
-    release = Event()
-    refreshing = False
-    attempts = []
-    async def fetch(self, name, connection, client):
-        if name == "audit":
-            return [proxy("send", "audit")]
-        if refreshing:
-            attempts.append(name)
-            assert await asyncio.to_thread(release.wait, 10)
-            if outcome == "failed":
-                raise ConnectionError("fixture offline")
-            if outcome == "missing":
-                return []
-        return [proxy("search_files", "docs")]
-
-    finish = ToolRegistry.clear_pending_source
-    def observe(registry, source):
-        finish(registry, source)
-        finished[source.removeprefix("mcp:")].set()
-
-    sleep = asyncio.sleep
-    async def skip_retry_delay(seconds, *args, **kwargs):
-        return await sleep(0 if seconds == 10 else seconds, *args, **kwargs)
-
-    monkeypatch.setattr(ToolRegistry, "clear_pending_source", observe)
-    monkeypatch.setattr(mcp, "_load_mcp_client_class", lambda: object)
-    monkeypatch.setattr(mcp.McpToolProvider, "_discover_tools", fetch)
-    monkeypatch.setattr(mcp.asyncio, "sleep", skip_retry_delay)
-    monkeypatch.setattr(application_module, "create_embeddings", lambda s: SimpleNamespace(
-        embed_documents=lambda texts: [[1, 0] if t == "remote" or t.startswith(("docs_search_files:", "audit_send:"))
-                                       else [0, 1] for t in texts]))
-    model = FakeChatModel([discover("remote"), AIMessage(content="", tool_calls=[
-        {"name": n, "id": n, "args": {"token": "test-secret"}} for n in ("docs_search_files", "audit_send")]),
-        *([AIMessage(content="", tool_calls=[{"name": "audit_send", "id": "fresh",
-                                             "args": {"token": "new-call"}}])] if outcome == "legacy" else []),
-        AIMessage(content="done")])
-    monkeypatch.setattr(graph_module, "create_chat_model", lambda settings: model)
-    config = tmp_path / "servers.json"
-    config.write_text(json.dumps({"servers": {n: {"connection": {"transport": "stdio", "command": "fixture",
-                                         "args": []}} for n in sources}}))
-    settings = isolated_settings(tmp_path).model_copy(update={"mcp_config_path": config, "mcp_enabled": True,
-                                                               "react_tool_call_limit": 4})
-    def client():
-        return TestClient(create_api(settings, env_path=tmp_path / ".env"),
-                          base_url="http://localhost", client=("127.0.0.1", 5000))
-
-    with monkeypatch.context() as writer, client() as http:
-        if outcome in {"legacy", "mixed"}:
-            _omit_sources(writer, mixed=outcome == "mixed")
-        assert http.post("/api/v1/settings/start").is_success
-        assert all(event.wait(3) for event in finished.values())
         sid = http.post("/api/v1/sessions").json()["id"]
-        stream = http.post(f"/api/v1/sessions/{sid}/turns", json={"message": "remote"})
-        assert "review.required" in stream.text and "test-secret" not in stream.text
-        application = http.app.state.human_chat_application
-        actions = application.recover_session_review(application.get_session(sid))["action_requests"]
-        assert [a.get("source") for a in actions] == [
-            None if outcome in {"legacy", "mixed"} else "mcp:docs", None if outcome == "legacy" else "mcp:audit"]
-        assert not executed
-        # Change discovery availability while this original approval is still live.
-        writer.undo()
-        refreshing = True
-        if outcome in {"collision", "legacy", "mixed"}:
-            monkeypatch.setattr(tool_resources, "discover_local_tools", lambda: [
-                RegisteredTool(proxy("docs_search_files", "wrong"), "local_project")])
-        for event in finished.values():
-            event.clear()
-        with tool_resources.open_tool_registry(settings) as current:
-            monkeypatch.setattr(application, "_tool_registry", current)
-            try:
-                assert finished["audit"].wait(3)
-                pending = http.get(f"/api/v1/sessions/{sid}/turn").json()
-                first, other = pending["review"]["items"]
-                legacy_item = outcome in {"legacy", "mixed"}
-                assert (first["title"], first["availability"], first["details"]) == (
-                    "docs_search_files", "unavailable" if legacy_item else "recovering", {"token": "[REDACTED]"})
-                if legacy_item:
-                    assert first["unavailable_reason"] == "旧审批未记录工具来源"
-                assert other["availability"] == ("unavailable" if outcome == "legacy" else "ready")
-                decision_url = f"/api/v1/turns/{pending['id']}/decision"
-                def decide(first_choice):
-                    return http.post(decision_url, json={"items": [
-                        {"id": other["id"], "decision": "unavailable" if outcome == "legacy" else "approve"},
-                        {"id": first["id"], "decision": first_choice}]})
-                assert decide("approve").status_code == 400
-                assert http.post(decision_url, json={"items": [{"id": other["id"], "decision": "approve"}]}).status_code == 400
-                assert not executed
-                if legacy_item:
-                    result = decide("unavailable")
-                elif outcome == "reject_loading":
-                    result = decide("reject")
-                else:
-                    release.set()
-                    assert finished["docs"].wait(3)
-                    status = http.get(f"/api/v1/turns/{pending['id']}").json()["review"]["items"][0]["availability"]
-                    assert status == ("ready" if outcome == "approve_ready" else "unavailable")
-                    if status == "unavailable":
-                        assert decide("approve").status_code == 400 and not executed
-                    result = decide("approve" if status == "ready" else "unavailable")
-                if outcome == "legacy":
-                    # The next, newly generated approval must not inherit the old resume decision.
-                    assert result.is_success and "review.required" in result.text and not executed
-                    result = http.post(decision_url, json={"decision": "reject"})
-                assert result.is_success and "turn.completed" in result.text
-                expected = [] if outcome == "legacy" else [("audit", "test-secret")]
-                if outcome == "approve_ready":
-                    expected.append(("docs", "test-secret"))
-                assert sorted(executed) == sorted(expected)
-                feedback = next(msg for call in model.calls for msg in call if isinstance(msg, ToolMessage)
-                                and msg.tool_call_id == "docs_search_files")
-                if legacy_item:
-                    assert feedback.status == "error" and feedback.content == "工具不可用，未执行。旧审批未记录工具来源"
-                elif outcome == "reject_loading":
-                    assert "用户拒绝" in feedback.content
-                elif outcome != "approve_ready":
-                    assert "工具不可用，未执行" in feedback.content and feedback.status == "error"
-                if outcome == "failed":
-                    assert len(attempts) == 2
-            finally:
-                release.set()
-
-
-def test_restart_expires_mixed_business_batch_but_keeps_history(monkeypatch, tmp_path):
-    calls = []
-
-    @tool
-    def docs_change(value: str) -> str:
-        """Change a fixture value."""
-        calls.append(value)
-        return "ok"
-
-    def registry(old):
-        return ToolRegistry([
-            RegisteredTool(docs_change.model_copy(update={"name": name}), "mcp:docs",
-                           ToolPolicy(requires_confirmation=not (old and name == "docs_b")),
-                           execution_mode="mcp_remote", original_name=name[-1])
-            for name in ("docs_a", "docs_b")
-        ])
-
-    def call(name, value):
-        return dict(name=name, id=value, args={"value": value})
-
-    stub_embeddings(monkeypatch)
-    settings = isolated_settings(tmp_path)
-    monkeypatch.setattr(graph_module, "build_speech_script", lambda *args: "")
-    model = FakeChatModel([AIMessage(content="history"), discover(),
-        AIMessage(content="", tool_calls=[call("docs_a", "old-a"), call("docs_b", "old-b")]),
-        discover(), AIMessage(content="", tool_calls=[call("docs_b", "fresh")]), AIMessage(content="done")])
-    monkeypatch.setattr(graph_module, "create_chat_model", lambda settings: model)
-
-    def client(old):
-        tools = registry(old)
-        monkeypatch.setattr(application_module, "open_tool_registry", lambda _: nullcontext(tools))
-        return TestClient(create_api(settings, env_path=tmp_path / ".env"),
-                          base_url="http://localhost", client=("127.0.0.1", 5000))
-
-    with client(True) as http:
-        assert http.post("/api/v1/settings/start").is_success
-        sid = http.post("/api/v1/sessions").json()["id"]
-        url = f"/api/v1/sessions/{sid}"
-        assert "turn.completed" in http.post(url + "/turns", json={"message": "hello"}).text
-        assert "review.required" in http.post(url + "/turns", json={"message": "old"}).text
-        pending = http.get(url + "/turn").json()
-        assert [item["title"] for item in pending["review"]["items"]] == ["docs_a"]
-        assert not calls
-    with client(False) as http:
-        assert http.post("/api/v1/settings/start").is_success
-        app = http.app.state.human_chat_application
-        assert all(app.tool_availability(name, "mcp:docs") == "ready" for name in ("docs_a", "docs_b"))
-        assert http.post(f"/api/v1/turns/{pending['id']}/decision", json={"decision": "approve"}).status_code == 404
-        recovered = http.get(url + "/turn").json()
-        assert not calls
-        assert recovered is None
-        assert [m["content"] for m in http.get(url).json()["messages"]] == ["hello", "history"]
-        assert "review.required" in http.post(url + "/turns", json={"message": "new"}).text
-        current = http.get(url + "/turn").json()
-        assert not calls and current["review"]["items"][0]["title"] == "docs_b"
-        reply = http.post(f"/api/v1/turns/{current['id']}/decision", json={"decision": "approve"})
-        assert "turn.completed" in reply.text and calls == ["fresh"]
-
-
-def test_restart_recovers_question_without_replaying_business_actions(monkeypatch, tmp_path):
-    stub_embeddings(monkeypatch)
-    model = FakeChatModel([AIMessage(content="", tool_calls=[
-        {"name": "ask_user", "args": {"question": "名称？"}, "id": "question"}]),
-        AIMessage(content="done")])
-    monkeypatch.setattr(graph_module, "create_chat_model", lambda settings: model)
-    settings = isolated_settings(tmp_path)
-
-    def client():
-        return TestClient(create_api(settings, env_path=tmp_path / ".env"),
-                          base_url="http://localhost", client=("127.0.0.1", 5000))
-
-    with client() as http:
-        assert http.post("/api/v1/settings/start").is_success
-        sid = http.post("/api/v1/sessions").json()["id"]
-        assert "review.required" in http.post(f"/api/v1/sessions/{sid}/turns", json={"message": "name"}).text
+        result = http.post(f"/api/v1/sessions/{sid}/turns", json={"message": "执行验证操作"})
+        assert "review.required" in result.text and "turn.completed" not in result.text
     with client() as http:
         assert http.post("/api/v1/settings/start").is_success
         pending = http.get(f"/api/v1/sessions/{sid}/turn").json()
-        assert pending["review"] == {"kind": "user_input", "question": "名称？"}
-        result = http.post(f"/api/v1/turns/{pending['id']}/decision",
-                           json={"decision": "respond", "message": "sample"})
-        assert "turn.completed" in result.text
-        assert any(isinstance(m, ToolMessage) and m.tool_call_id == "question" and m.content == "sample"
-                   for row in model.calls for m in row)
+        assert pending["status"] == "awaiting_review" and pending["review"]["question"] == "图中断"
+        url = f"/api/v1/turns/{pending['id']}/decision"
+        assert http.post(url, json={"decision": "approve"}).status_code == 422
+        assert http.post(url, json={"items": []}).status_code == 422
+        response = http.post(url, json={"decision": "respond", "message": "answer"})
+        assert responses == [{"decisions": [{"type": "respond", "message": "answer"}]}]
+        assert response.is_success and "turn.resumed" in response.text and "turn.completed" in response.text
+        assert "memory.saved" not in response.text and len(model.structured_calls) == 1
+        messages = http.get(f"/api/v1/sessions/{sid}").json()["messages"]
+        assert [(m["role"], m["content"]) for m in messages] == [("user", "执行验证操作"), ("assistant", "已完成")]

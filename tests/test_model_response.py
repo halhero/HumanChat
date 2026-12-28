@@ -4,6 +4,7 @@ import json
 
 import pytest
 from langchain.agents import create_agent
+from langgraph.runtime import Runtime
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
@@ -132,14 +133,9 @@ def test_normal_step_and_two_failed_submissions_record_only_one_attempt(tmp_path
     assert _run(valid, tmp_path, [], [])["structured_response"].status == "completed"
     assert len(valid.inputs) == 1
     model = Model(responses=[_reply(_submission(result="missing status")), _reply(_submission(), _submission("two"))])
-    agent, context = _agent(model, tmp_path, [], [])
-    monkeypatch.setattr(executor, "create_agent", lambda **kwargs: agent)
-    node = executor.build_step_node(model, Settings(), [ask_user], _registry([]), None, "zh")
+    node = executor.build_step_node(model, Settings(), _registry([]), None, "zh")
     step = PlanStep(instruction="report", success_criteria="done", review_after=False)
-    # Isolate the new executor before the production graph is switched.
-    invoke = agent.invoke
-    monkeypatch.setattr(agent, "invoke", lambda data, config: invoke(data, config, context=context))
-    update = node(ChatState(question="test", remaining_steps=[step]), {})
+    update = node(ChatState(question="test", remaining_steps=[step]), {}, Runtime(context={"work_dir": tmp_path}))
     assert len(model.inputs) == 2 and update["remaining_steps"] == []
     [record] = update["step_history"]
     assert record.result.status == "failed" and "可能已经生效" in record.result.result

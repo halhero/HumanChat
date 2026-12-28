@@ -59,10 +59,14 @@ def write(path: str, content: str, write_operation: str = "") -> str:
     """在指定路径新建 UTF-8 文件，或在用户批准覆盖时替换文件全文。"""
     if write_operation not in {"create", "overwrite"}:
         raise FileOperationError("NO_OPERATION", "未确认新建或覆盖方式，未执行。")
-    mode = "x" if write_operation == "create" else "w"
+    mode = "x" if write_operation == "create" else "r+"
     try:
         with open(path, mode, encoding="utf-8", newline="") as stream:
             stream.write(content)
+            if write_operation == "overwrite":
+                stream.truncate()
+    except FileNotFoundError as exc:
+        raise FileOperationError("MISSING", "目标或上级目录不存在，未写入。") from exc
     except FileExistsError as exc:
         raise FileOperationError("EXISTS", "文件已存在。本次只获准新建，未覆盖该文件。") from exc
     except OSError as exc:

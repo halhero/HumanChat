@@ -279,7 +279,7 @@ class PermissionRequest:
         for grant in self.filesystem:
             scope = _target_scope(grant.path, grant.access)
             if file_tool:
-                changed = scope == "directory"
+                changed = scope == "directory" or (grant.scope == "file" and scope == "new")
             else:
                 changed = grant.scope != "new" and scope != grant.scope
             if changed:

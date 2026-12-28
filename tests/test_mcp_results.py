@@ -182,14 +182,16 @@ def test_remote_timeout_releases_client_after_reply(tmp_path, monkeypatch, close
             if self.slow and self.is_closed:
                 closed.set()
 
-    clear = ToolRegistry.clear_pending_source
+    register = ToolRegistry.register_many
 
-    def ready(registry, name):
-        clear(registry, name)
-        published.set()
+    def ready(registry, entries):
+        added = register(registry, entries)
+        if "docs_ticket" in registry:
+            published.set()
+        return added
 
     monkeypatch.setattr(sessions, "create_mcp_http_client", Client)
-    monkeypatch.setattr(ToolRegistry, "clear_pending_source", ready)
+    monkeypatch.setattr(ToolRegistry, "register_many", ready)
     server = _handler({"fast": (["ok"], None)}, received, threading.Event(), block_response)
     with ThreadingHTTPServer(("127.0.0.1", 0), server) as http:
         owner = ExitStack()

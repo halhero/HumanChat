@@ -6,7 +6,7 @@ import {
   isAbortError, resumeTurn, startTurn,
 } from "../api";
 import type {
-  ChatMessage, CompletedMessageEvent, ConversationEvent, ReviewDecision, ReviewItem, ReviewRequest,
+  ChatMessage, CompletedMessageEvent, ConversationEvent, ReviewDecision, ReviewRequest,
 } from "../types";
 
 interface ConversationOptions {
@@ -29,7 +29,6 @@ export function useConversation({
   const [currentTurnId, setCurrentTurnId] = useState<string | null>(null);
   const runningReviews = useRunningReviews(activeSessionId);
   const [review, setReview] = useState<ReviewRequest | null>(null);
-  const [skippedReview, setSkippedReview] = useState<{ session: string; items: ReviewItem[] } | null>(null);
   const streamControllerRef = useRef<AbortController | null>(null);
   const optimisticSequence = useRef(0);
   const locked = busy || review !== null || inputBlocked;
@@ -103,27 +102,6 @@ export function useConversation({
     return () => controller.abort();
   }, [activeSessionId, setError]);
 
-  const recoveringReview = review?.kind === "tool" && review.items.some(item => item.availability === "recovering");
-  useEffect(() => {
-    if (!recoveringReview || !currentTurnId || busy) return;
-    const controller = new AbortController();
-    let timer: number;
-    const refresh = async () => {
-      try {
-        const turn = await getTurn(currentTurnId, controller.signal);
-        if (controller.signal.aborted || turn.status !== "awaiting_review" || !turn.review) return;
-        setReview(turn.review);
-        if (turn.review.kind === "tool" && turn.review.items.some(it => it.availability === "recovering")) {
-          timer = window.setTimeout(refresh, 750);
-        }
-      } catch (reason) {
-        if (!controller.signal.aborted) setError(errorMessage(reason));
-      }
-    };
-    timer = window.setTimeout(refresh, 750);
-    return () => { controller.abort(); window.clearTimeout(timer); };
-  }, [recoveringReview, currentTurnId, activeSessionId, busy, setError]);
-
   useEffect(
     () => () => {
       streamControllerRef.current?.abort();
@@ -139,14 +117,9 @@ export function useConversation({
   const handleConversationEvent = (event: ConversationEvent) => {
     switch (event.type) {
       case "turn.started":
-        setSkippedReview(null);
         setProgress("正在理解你的问题");
         break;
       case "turn.resumed":
-        if (review?.kind === "tool" && activeSessionId) {
-          const items = review.items.filter(it => it.unavailable_reason);
-          if (items.length) setSkippedReview({ session: activeSessionId, items });
-        }
         setReview(null);
         setProgress("正在继续处理");
         break;
@@ -306,7 +279,7 @@ export function useConversation({
   };
 
   return {
-    messages, review, skippedReview, currentTurnId, progress, busy, locked, loadingHistory,
+    messages, review, currentTurnId, progress, busy, locked, loadingHistory,
     runningReviews,
     sessionReady: !!activeSessionId && readySession === activeSessionId,
     submit, cancel, submitReview,

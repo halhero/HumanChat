@@ -5,17 +5,18 @@ from langchain.agents.middleware import ToolCallLimitMiddleware
 from langchain.agents.middleware.tool_call_limit import ToolCallLimitExceededError
 from langchain_core.messages import AIMessage
 from langchain_core.runnables import RunnableConfig
-from langchain_core.utils.function_calling import convert_to_openai_tool
+from langgraph.runtime import Runtime
 from langgraph.errors import GraphBubbleUp
 
 from human_chat.agent.model_response import StepSubmissionError
 from human_chat.agent.plan_execute.prompts import PLAN_STEP_PROMPT
+from human_chat.agent.ask_user import ask_user
 from human_chat.agent.state import ChatState
+from human_chat.agent.tool_calls import ExecutorReview
+from human_chat.context.execution_tools import prepare_execution_tools
 from human_chat.context.request import assemble_plan_request
 from human_chat.execution import StepExecutionRecord, StepResultSubmission
 from human_chat.logging_config import get_logger
-from human_chat.tool_discovery import ToolDiscovery
-from human_chat.tool_review import ExecutorReview
 
 logger = get_logger(__name__)
 
@@ -27,14 +28,13 @@ class StepToolLimit(ToolCallLimitMiddleware):
         return tool_call["name"] != StepResultSubmission.__name__
 
 
-def build_step_node(llm, settings, base_tools, tool_registry, memory_service, reply_language: str):
+def build_step_node(llm, settings, tool_registry, memory_service, reply_language: str):
     plan_step_agent = create_agent(
         model=llm,
-        tools=base_tools,
+        tools=[ask_user],
         response_format=StepResultSubmission,
         middleware=[
-            ToolDiscovery(tool_registry, settings),
-            ExecutorReview(),
+            ExecutorReview(tool_registry, settings),
             StepToolLimit(
                 thread_limit=settings.plan_step_tool_call_limit,
                 exit_behavior="error",
@@ -43,7 +43,7 @@ def build_step_node(llm, settings, base_tools, tool_registry, memory_service, re
         name="human_chat_plan_step",
     )
 
-    def execute_plan_step(state: ChatState, config: RunnableConfig):
+    def execute_plan_step(state: ChatState, config: RunnableConfig, runtime: Runtime[dict]):
         step = state.remaining_steps[0]
         payload = {
             "resolved_request": state.resolved_request,
@@ -54,19 +54,19 @@ def build_step_node(llm, settings, base_tools, tool_registry, memory_service, re
         }
         used_ask_user = False
         try:
-            names = [name for name in step.suggested_tool_names if name in tool_registry]
+            initial = prepare_execution_tools(tool_registry, runtime.context["work_dir"])
             prompt = PLAN_STEP_PROMPT + f"\n调用 ask_user 时，请用 {reply_language} 撰写问题。"
-            tools = [*base_tools, *(tool_registry.get_tool(name) for name in names)]
             messages, diagnostics = assemble_plan_request(
-                prompt, payload, state.memory_context, memory_service,
-                [convert_to_openai_tool(tool) for tool in tools], settings,
+                initial.instructions + prompt, payload, state.memory_context, memory_service,
+                initial.schemas, settings,
                 response_format=StepResultSubmission,
             )
             if diagnostics:
                 logger.info("Memory context diagnostics: %s", diagnostics)
             result = plan_step_agent.invoke(
-                {"loaded_tool_names": names, "messages": messages},
+                {"messages": messages},
                 config=config,
+                context={**runtime.context, "initial_tools": initial},
             )
             submission = StepResultSubmission.model_validate(result["structured_response"])
             used_ask_user = any(

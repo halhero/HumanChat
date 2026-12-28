@@ -282,5 +282,5 @@ def test_selected_memory_reaches_real_graph_model_input(monkeypatch, tmp_path):
         tool_search=SimpleNamespace(search=lambda queries: []),
         context_builder=MemoryContextBuilder(retriever, selector, settings),
     )
-    assert graph.invoke({"question": "代码审查Python"})["assistant_text"] == "风险结论"
+    assert graph.invoke({"question": "代码审查Python"}, context={"work_dir": tmp_path})["assistant_text"] == "风险结论"
     assert item.text in model.calls[0][0].content

@@ -146,7 +146,12 @@ def test_write_uses_only_approved_operation_and_body(executor, tmp_path, monkeyp
         return "approve"
 
     assert send(overwrite).status == "success" and target.read_bytes() == body.encode()
-    target.rename(work / "saved")
+    def removed(review):
+        target.rename(work / "saved")
+        return "approve"
+
+    stale = send(removed)
+    assert stale.status == "error" and not target.exists()
     assert send(lambda _: "approve").status == "success" and target.read_bytes() == body.encode()
     assert payloads == [{"path": str(target), "content": body, "write_operation": op}
                         for op in ("create", "overwrite", "create")]
@@ -261,3 +266,59 @@ def test_edit_without_safe_unique_match_never_writes(executor, tmp_path, body, o
     ], lambda _: "approve")
     assert result["edit"].status == "error" and reason in result["edit"].content
     assert target.read_bytes() == original
+
+
+def test_application_file_calls_block_active_and_default_env(executor, tmp_path, monkeypatch):
+    import asyncio
+
+    from langchain_core.messages import AIMessage, ToolMessage
+
+    from human_chat.application import open_human_chat_application
+    from human_chat.config import PROJECT_ROOT
+    from human_chat.conversation import ConversationService
+    from human_chat.session_workspace import workspace_path
+    from tests.application_settings import isolated_settings
+    from tests.model_fakes import FakeChatModel, stub_embeddings
+
+    stub_embeddings(monkeypatch)
+    settings = isolated_settings(tmp_path)
+    settings.react_tool_call_limit = 5
+    settings._dotenv_path = tmp_path / "active.env"
+    settings._dotenv_path.write_text("probe=private-sentinel", encoding="utf-8")
+    calls = [
+        _call("default", "read", path=str(PROJECT_ROOT / ".env"), purpose="test"),
+        _call("active", "read", path=str(settings._dotenv_path), purpose="test"),
+        _call("public", "read", path="notes.txt", purpose="test"),
+        _call("update", "write", path="out.txt", content="ok", purpose="test"),
+        _call("missing", "write", path="invalid", purpose="test"),
+    ]
+    model = FakeChatModel([AIMessage(content="", tool_calls=calls), AIMessage(content="done")])
+    monkeypatch.setattr("human_chat.agent.graph.create_chat_model", lambda _: model)
+
+    async def run():
+        with open_human_chat_application(settings) as app:
+            session = app.create_session()
+            work = workspace_path(session.id)
+            (work / "notes.txt").write_text("needle=public", encoding="utf-8")
+            service = ConversationService(app)
+            stream = await service.start_turn(session.id, "files")
+            decisions = []
+            async with asyncio.timeout(20):
+                async for event in service.iter_events(stream):
+                    if event.type == "review.updated" and event.data["items"]:
+                        item, = event.data["items"]
+                        assert not (work / "out.txt").exists()
+                        decisions.append(item["title"])
+                        service.submit_review(stream.turn_id, item["item_id"], {"decision": "approve"})
+            assert event.type == "turn.completed" and decisions == ["确认执行 write"]
+            assert (work / "out.txt").read_text() == "ok" and not (work / "invalid").exists()
+            assert settings._dotenv_path.read_text() == "probe=private-sentinel"
+            feedback = [m for m in model.calls[1] if isinstance(m, ToolMessage)]
+            assert len(feedback) == 5 and "private-sentinel" not in repr(feedback)
+            replies = {m.tool_call_id: m for m in feedback}
+            for key in ("default", "active"):
+                assert replies[key].status == "error" and "禁止访问" in replies[key].content
+            assert replies["public"].content == "1: needle=public"
+            assert replies["update"].status == "success" and replies["missing"].status == "error"
+
+    asyncio.run(run())

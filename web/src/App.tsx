@@ -10,7 +10,7 @@ import { Settings } from "./components/Settings";
 import { getSettings, type SettingsSnapshot } from "./settingsClient";
 import { useAssistantListening } from "./hooks/useAssistantListening";
 import "./assistant.css";
-import { ReviewDialog, UnavailableTool } from "./components/ReviewDialog";
+import { ReviewDialog, RunningReviewDialog } from "./components/ReviewDialog";
 import { Sidebar } from "./components/Sidebar";
 import { useVoice } from "./hooks/useVoice";
 
@@ -64,7 +64,7 @@ function Workspace({ snapshot, onSaved }: {snapshot: SettingsSnapshot | null; on
   });
 
   const {
-    messages, review, skippedReview, currentTurnId, progress, busy, locked, loadingHistory,
+    messages, review, runningReviews, currentTurnId, progress, busy, locked, loadingHistory,
     sessionReady, submit, cancel, submitReview,
   } = useConversation({
     activeSessionId,
@@ -142,10 +142,6 @@ function Workspace({ snapshot, onSaved }: {snapshot: SettingsSnapshot | null; on
             {m === "assistant" ? "助手" : "聊天"}</button>)}</div>
         <button className="icon-button settings-open" title="设置" aria-label="设置" disabled={locked} onClick={() => { voice.stopPlayback(); setSettingsOpen(true); }}><Settings2 size={19}/></button>
       </nav>}
-      {!review && skippedReview && skippedReview.session === activeSessionId && <details className="review-receipt">
-        <summary>未执行的旧工具调用（{skippedReview.items.length}）</summary>
-        {skippedReview.items.map(item => <UnavailableTool key={item.id} item={item}/>)}
-      </details>}
       {mode === "assistant" ? <AssistantView
         avatar={snapshot?.active?.avatar ?? ""} hasSession={!!activeSession}
         reply={lastReply?.content}
@@ -198,11 +194,10 @@ function Workspace({ snapshot, onSaved }: {snapshot: SettingsSnapshot | null; on
         </div>
       )}
 
+      <RunningReviewDialog reviews={runningReviews} onStop={() => void cancel()} />
       {review && (
         <ReviewDialog
-          key={currentTurnId + ":" + (review.kind === "tool" ? review.items[0].id : review.kind)}
-          assistantMode={mode === "assistant"}
-          turnId={currentTurnId}
+          key={currentTurnId}
           review={review}
           submitting={busy}
           onDecision={(decision) => void submitReview(decision)}

@@ -659,53 +659,6 @@ input:focus-visible {
   line-height: 1.55;
 }
 
-.review-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin: 18px 0 20px;
-}
-
-.review-item {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  gap: 8px;
-  padding: 12px;
-  border: 1px solid #dde2de;
-  border-radius: 7px;
-  background: #fafbfa;
-}
-
-.review-item strong,
-.review-item span {
-  color: #303b35;
-  font-size: 13px;
-  line-height: 1.5;
-  overflow-wrap: anywhere;
-}
-
-.review-item p {
-  margin: 3px 0 0;
-  color: #727c76;
-  font-size: 12px;
-}
-
-.review-item pre {
-  max-width: 100%;
-  margin: 0;
-  padding: 9px;
-  overflow-x: auto;
-  border: 1px solid #e1e4e1;
-  border-radius: 5px;
-  background: #f1f3f1;
-  color: #48524d;
-  font-size: 11px;
-  line-height: 1.5;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-
 .review-dialog__actions {
   display: flex;
   justify-content: flex-end;

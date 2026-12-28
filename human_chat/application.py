@@ -5,6 +5,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from human_chat.conversation.interactions import TurnInteractions
+
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.runtime import RunControl
 from langgraph.types import Command
@@ -107,8 +109,6 @@ class HumanChatApplication:
         self._tool_registry = tool_registry
         self._voice = voice
         self._memory_worker = memory_worker
-        # A checkpoint proves an interrupt exists, not that this instance offered the approval.
-        self._live_review_ids: dict[str, str] = {}
 
     def status(self) -> ApplicationStatus:
         return ApplicationStatus(
@@ -211,24 +211,20 @@ class HumanChatApplication:
     def recover_session_review(self, session: SessionRecord) -> dict | None:
         """Recover true interrupts, but never replay an abandoned executor invocation."""
         snapshot = self._read_session_snapshot(session)
-        for pending in snapshot.interrupts:
-            if isinstance(pending.value, dict):
-                actions = pending.value.get("action_requests", [])
-                if (any(action["name"] != "ask_user" for action in actions)
-                        and self._live_review_ids.get(session.id) != pending.id):
-                    self.discard_pending_turn(session.id)
-                    return None
-                return {**pending.value, "interrupt_id": pending.id}
-        if not snapshot.interrupts and snapshot.next in (("run_react_agent",), ("execute_plan_step",)):
+        # Old executor interrupts refer to removed HITL nodes. Never replay them.
+        if snapshot.next in (("run_react_agent",), ("execute_plan_step",)):
+            if snapshot.interrupts:
+                self.discard_pending_turn(session.id)
+                return None
             source = snapshot.values.get("input_source")
             recent = snapshot.values.get("messages", [])[-2:]
             if (source and source["session_id"] == session.id and source["user_id"] == self._settings.memory_user_id
                     and not any(message.id == source["id"] for message in recent)):
                 self.discard_pending_turn(session.id)
+        for pending in snapshot.interrupts:
+            if isinstance(pending.value, dict):
+                return pending.value
         return None
-
-    def tool_availability(self, name: str, source: str) -> str:
-        return self._tool_registry.availability(name, source)
 
     def discard_pending_turn(self, session_id: str) -> None:
         """Finish a stopped conversation phase without running pending tools.
@@ -237,7 +233,6 @@ class HumanChatApplication:
         clears pending Graph tasks while retaining the committed message history.
         """
         session = self.get_session(session_id)
-        self._live_review_ids.pop(session_id, None)
         config = _graph_config(session.thread_id)
         snapshot = self._graph.get_state(config)
         if self._memory_worker is not None:
@@ -266,6 +261,7 @@ class HumanChatApplication:
         question: str,
         *,
         control: RunControl,
+        interactions: TurnInteractions,
     ) -> Iterator[tuple[str, Any]]:
         session = self.get_session(session_id)
         source = new_source(
@@ -273,7 +269,7 @@ class HumanChatApplication:
             user_id=self._settings.memory_user_id,
             session_id=session.id,
         )
-        yield from self._stream_graph(session, source, control=control)
+        yield from self._stream_graph(session, source, control=control, interactions=interactions)
 
     def resume_turn(
         self,
@@ -281,15 +277,15 @@ class HumanChatApplication:
         value: dict,
         *,
         control: RunControl,
+        interactions: TurnInteractions,
     ) -> Iterator[tuple[str, Any]]:
         session = self.get_session(session_id)
         if self.recover_session_review(session) is None:
             raise ValueError("当前会话没有可恢复的确认请求。")
-        self._live_review_ids.pop(session_id, None)
         yield from self._stream_graph(
             session,
             Command(resume={"decisions": value["decisions"]}),
-            control=control,
+            control=control, interactions=interactions,
         )
 
     def _stream_graph(
@@ -298,11 +294,15 @@ class HumanChatApplication:
         request: SourceMessage | Command,
         *,
         control: RunControl,
+        interactions: TurnInteractions,
     ) -> Iterator[tuple[str, Any]]:
         # Before registration and failure cleanup: a rejected input has no checkpoint.
-        context: dict[str, Any] = {"work_dir": require_workspace(session.id)}
-        if self._settings._dotenv_path is not None:
-            context["dotenv_path"] = self._settings._dotenv_path.resolve()
+        context = {
+            "work_dir": require_workspace(session.id),
+            "request_approval": interactions.request_approval,
+            "request_user_input": interactions.request_user_input,
+            "check_start": interactions.check_start,
+        }
         question = None
         if isinstance(request, SourceMessage):
             question = request.content
@@ -323,8 +323,6 @@ class HumanChatApplication:
             ):
                 if mode == "values" and isinstance(data, dict):
                     latest_state = data
-                if mode == "updates" and data.get("__interrupt__"):
-                    self._live_review_ids[session.id] = data["__interrupt__"][0].id
                 yield mode, data
             if self._memory_worker is not None:
                 snapshot = self._graph.get_state(_graph_config(session.thread_id))

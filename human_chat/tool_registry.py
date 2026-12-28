@@ -10,7 +10,6 @@ from human_chat.logging_config import get_logger
 logger = get_logger(__name__)
 INTERNAL_TOOL_NAMES = {
     "ask_user": "request user input",
-    "search_tools": "search the business tool catalog",
     "StepResultSubmission": "submit the plan step result",
 }
 
@@ -43,7 +42,6 @@ class ToolRegistry:
         self._lock = Lock()
         self._registrations: list[RegisteredTool] = []
         self._by_name: dict[str, RegisteredTool] = {}
-        self._pending_sources: set[str] = set()
         self.register_many(registrations)
 
     def register_many(self, registrations) -> int:
@@ -88,21 +86,6 @@ class ToolRegistry:
     def __contains__(self, name: str) -> bool:
         with self._lock:
             return name in self._by_name
-
-    def mark_sources_pending(self, sources) -> None:
-        with self._lock:
-            self._pending_sources.update(sources)
-
-    def clear_pending_source(self, source: str) -> None:
-        with self._lock:
-            self._pending_sources.discard(source)
-
-    def availability(self, name: str, source: str) -> str:
-        with self._lock:
-            entry = self._by_name.get(name)
-            if entry is not None and entry.source == source:
-                return "ready"
-            return "recovering" if source in self._pending_sources else "unavailable"
 
     def get_tool(self, name: str) -> Any:
         return self.get_registration(name).tool

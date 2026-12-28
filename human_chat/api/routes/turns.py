@@ -10,7 +10,7 @@ from human_chat.api.models import (
     TurnStatusResponse,
 )
 from human_chat.api.sse import conversation_stream_response
-from human_chat.conversation.models import ItemizedReviewRequest, ReviewDecisionRequest, ReviewNotPending
+from human_chat.conversation.models import ReviewDecisionRequest, ReviewNotPending
 from human_chat.conversation import (
     ReviewDecisionError,
     SessionBusyError,
@@ -83,7 +83,7 @@ async def decide_review_item(
 @router.post("/turns/{turn_id}/decision")
 async def decide_turn(
     turn_id: str,
-    payload: ReviewDecisionRequest | ItemizedReviewRequest,
+    payload: ReviewDecisionRequest,
     request: Request,
     conversations: ConversationServiceDependency,
 ):
