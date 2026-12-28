@@ -31,8 +31,23 @@ pytestmark = pytest.mark.skipif(sys.platform != "win32" or not shutil.which("wxc
 # the OS value; conftest still redirects all HumanChat workspaces and run roots.
 WINDOWS_LOCAL = os.environ.get("LOCALAPPDATA")
 
+LOOPBACK_PROBE = """
+def loopback(port):
+    import socket
+    with socket.socket() as client:
+        client.settimeout(2)
+        try:
+            client.connect(("127.0.0.1", int(port)))
+        except TimeoutError:
+            return "timeout"
+        except (ConnectionRefusedError, PermissionError) as error:
+            return str(error.winerror)
+        return "connected"
+"""
+BLOCKED = {"timeout", "10013", "10061"}  # WSAEACCES, WSAECONNREFUSED
+
 # The protocol peer needs no GUI imports. All observations are written under the fake Downloads.
-PEER = r"""
+PEER = LOOPBACK_PROBE + r"""
 import json,os,sys,time
 from pathlib import Path
 folder = Path(sys.argv[1])
@@ -42,6 +57,8 @@ for key, path in temps.items():
     (Path(path) / key).write_bytes(b"temporary")
 data = dict(pid=os.getpid(), tmp=temps["TMPDIR"], temps=temps, cwd=os.getcwd(), service=os.environ["INSTANCE"],
             visible=os.getenv("UNRELATED"), checks={}, requests=[])
+if "PROBE_PORT" in os.environ:
+    data["loopback"] = loopback(os.environ["PROBE_PORT"])
 for value in sys.argv[2:]:
     path = Path(value)
     try:
@@ -137,7 +154,7 @@ def _check_released(reports, count):
 
 @pytest.mark.parametrize("program", [sys.executable, str(Path(sys.base_prefix) / "python.exe")],
                          ids=["active", "base"])
-def test_real_stdio_checks_access_and_starts_only_approved_calls(tmp_path, folders, program):
+def test_real_stdio_checks_access_and_starts_only_approved_calls(tmp_path, folders, program, host_port):
     desktop, docs, downloads = folders
     files = [p / "sample" for p in (*folders, tmp_path)] + [downloads / "secret.db"]
     for path in files:
@@ -150,7 +167,7 @@ def test_real_stdio_checks_access_and_starts_only_approved_calls(tmp_path, folde
         policy.rule_for(files[-1])
     builtin = permissions.builtin_policy(settings, tmp_path / "sessions/one", shell=False)
     assert builtin.rule_for(files[3]).access == "read"
-    server = _server(downloads, *files)
+    server = _server(downloads, *files, env={"PROBE_PORT": str(host_port)})
     server.connection["command"] = program
     connection = resolve_mcp_connection("docs", server, tmp_path)
     with sandboxed_connection(settings, connection) as launch:
@@ -183,6 +200,7 @@ def test_real_stdio_checks_access_and_starts_only_approved_calls(tmp_path, folde
         _check_released(reports, 3)
         assert sorted(r.get("value", "") for r in reports) == ["", "a", "c"]
         for r in reports:
+            assert r["loopback"] in BLOCKED
             assert r["checks"] == dict(zip(map(str, files), expected))
             assert r["cwd"] == str(tmp_path) and r["visible"] is None
         assert [p.read_bytes() for p in files] == [b"original", b"original", b"changed", b"original", b"original"]
@@ -190,23 +208,26 @@ def test_real_stdio_checks_access_and_starts_only_approved_calls(tmp_path, folde
         bridge.close()
 
 
-def test_real_retry_and_sibling_use_fresh_containers(tmp_path, folders):
+def test_real_retry_and_sibling_use_fresh_containers(tmp_path, folders, host_port):
     downloads = folders[-1]
     settings = Settings(mcp_config_path=tmp_path / "mcp.json")
     other = tmp_path / "second"
     other.mkdir()
-    second = _server(downloads, env={"INSTANCE": "two"})
+    second = _server(downloads, env={"INSTANCE": "two", "PROBE_PORT": str(host_port)})
     second.connection["command"] = str(Path(sys.base_prefix) / "python.exe")
     second.connection["cwd"] = str(other)
     bridge = McpAsyncBridge()
     try:
         registry = ToolRegistry()
         provider = McpToolProvider(settings, bridge, concurrency=2, environment={})
-        servers = {"docs": _server(downloads, env={"FAIL_FIRST": "1"}), "retry": second}
+        first = _server(downloads, env={"FAIL_FIRST": "1", "PROBE_PORT": str(host_port)})
+        servers = {"docs": first, "retry": second}
         bridge.run(provider.publish(registry, servers), timeout=30, operation="publish")
         assert {e.source for e in registry.registrations()} == {"mcp:docs", "mcp:retry"}
         reports = _records(downloads)
         _check_released(reports, 3)
+        for report in reports:
+            assert report["loopback"] in BLOCKED
         assert sorted((r["service"], r["cwd"], len(r["requests"])) for r in reports) == [
             ("one", str(tmp_path), 0), ("one", str(tmp_path), 2), ("two", str(other), 2),
         ]
@@ -332,26 +353,44 @@ def test_real_shared_folder_intersection_and_nested_downloads(tmp_path, folders,
     assert _run_probe(tmp_path, policy, ACCESS, *files).stdout.splitlines() == [s.encode() for s in expected]
 
 
-def test_network_preset_and_real_host_loopback_isolation(tmp_path, folders):
+@pytest.fixture
+def host_port():
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(2)
+        address = listener.getsockname()
+        with socket.create_connection(address, timeout=2) as control:
+            control.sendall(b"H")
+            peer, _ = listener.accept()
+            with peer:
+                assert peer.recv(1) == b"H"
+        yield address[1]
+        # An unexpected successful handshake would still be queued here.
+        listener.setblocking(False)
+        with pytest.raises(BlockingIOError):
+            listener.accept()
+
+
+def test_network_preset_and_real_host_loopback_isolation(tmp_path, folders, host_port):
     work = tmp_path / "sessions/one"
     work.mkdir(parents=True)
     files = permissions.builtin_policy(Settings(), work, shell=False)
     shell = permissions.builtin_policy(Settings(), work, shell=True)
     granted = permissions.permission_delta(shell, [], "test").apply_to(shell)
     mcp = _policy(Settings())
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        listener.listen()
-        port = listener.getsockname()[1]
-        probe = "import socket,sys;s=socket.socket();s.settimeout(2);print(s.connect_ex(('127.0.0.1',int(sys.argv[1]))))"
-        for base, mode in [(files, "deny"), (shell, "deny"), (granted, "allow"), (shell, "deny"), (mcp, "allow")]:
-            config = mxc_config(["example"], base, work, {})
-            assert config["network"] == {"egress": {"default": mode},
-                                         "ingress": {"default": "deny", "hostLoopback": "deny"}}
-            assert config["ui"]["disable"] is True
-            if base is mcp or base is granted:
-                code, = _run_probe(tmp_path, base, probe, port).stdout.splitlines()
-                assert int(code) != 0
+    probe = LOOPBACK_PROBE + "import sys; print(loopback(sys.argv[1]))"
+    for base, mode in [(files, "deny"), (shell, "deny"), (granted, "allow"), (shell, "deny"), (mcp, "allow")]:
+        config = mxc_config(["example"], base, work, {})
+        assert config["network"] == {"egress": {"default": mode},
+                                     "ingress": {"default": "deny", "hostLoopback": "deny"}}
+        assert config["ui"]["disable"] is True
+        code, = _run_probe(tmp_path, base, probe, host_port).stdout.splitlines()
+        assert code.decode() in BLOCKED
+        if base is granted:
+            child = "import subprocess,sys;subprocess.run([sys.executable,'-I','-S','-c',*sys.argv[1:]],check=True)"
+            code, = _run_probe(tmp_path, base, child, probe, host_port).stdout.splitlines()
+            assert code.decode() in BLOCKED
 
 
 def test_loaded_env_cannot_be_granted_even_inside_writable_folder(tmp_path, folders, caplog):
