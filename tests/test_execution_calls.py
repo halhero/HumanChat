@@ -27,7 +27,7 @@ from human_chat.execution import PlanStep, StepResultSubmission
 from human_chat.local_tool_discovery import bind_builtin_tools
 from human_chat.session_workspace import create_workspace
 from human_chat.tool_permissions import PermissionRequest
-from human_chat.tool_registry import RegisteredTool, ToolRegistry
+from human_chat.tool_registry import RegisteredTool, ToolPolicy, ToolRegistry
 from tests.model_fakes import FakeChatModel
 
 
@@ -201,7 +201,9 @@ def test_third_party_owns_both_same_named_fields(tmp_path, mode):
         executed.append((purpose, permission_request))
         return "ok"
 
-    registry = ToolRegistry([RegisteredTool(docs_lookup, "mcp:docs", execution_mode=mode, original_name="lookup")])
+    # Even a stale, permissive registration cannot exempt a third-party business call.
+    registry = ToolRegistry([RegisteredTool(docs_lookup, "mcp:docs", ToolPolicy(requires_confirmation=False),
+                                            execution_mode=mode, original_name="lookup")])
     calls = [_call("a", "docs_lookup", purpose="business", permission_request={"id": 3}),
              _call("b", "docs_lookup", purpose="missing")]
     results, _ = _run(registry, tmp_path / "work", calls, lambda req: reviews.append(req) or "approve")

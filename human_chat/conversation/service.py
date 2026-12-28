@@ -141,7 +141,6 @@ class ConversationService:
                 decisions = [request.decision] * len(ids)
                 rejection = request.message or rejection
             results = []
-            unsourced_names = []
             for item, choice in zip(pending_review.items, decisions, strict=True):
                 status = availability[item.id]
                 if choice == "unavailable" and status != "unavailable":
@@ -151,14 +150,13 @@ class ConversationService:
                 if status == "unavailable" and choice == "approve":
                     raise ReviewDecisionError("原工具不可用，不能批准该调用。")
                 if item.source is None:
-                    unsourced_names.append(item.name)
                     results.append({"type": "reject", "message": TOOL_UNAVAILABLE + LEGACY_SOURCE_REASON})
                 elif choice == "unavailable":
                     results.append({"type": "reject", "message": TOOL_UNAVAILABLE})
                 else:
                     results.append({"type": "approve"} if choice == "approve" else
                                    {"type": "reject", "message": rejection})
-            return {"decisions": results, **({"legacy_review_names": unsourced_names} if unsourced_names else {})}
+            return {"decisions": results}
 
         if isinstance(pending_review, UserInputReview):
             decision = request.decision

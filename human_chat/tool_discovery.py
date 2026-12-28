@@ -78,4 +78,8 @@ class ToolDiscovery(AgentMiddleware):
                                tool_call_id=request.tool_call["id"], status="error")
         if self.registry.availability(name, binding["source"]) != "ready":
             return ToolMessage(content=TOOL_UNAVAILABLE, name=name, tool_call_id=request.tool_call["id"], status="error")
-        return handler(request.override(tool=self.registry.get_tool(name)))
+        entry = self.registry.get_registration(name)
+        if entry.policy.requires_confirmation and not binding["requires_confirmation"]:
+            return ToolMessage(content="旧调用未按当前策略审批，未执行。", name=name,
+                               tool_call_id=request.tool_call["id"], status="error")
+        return handler(request.override(tool=entry.tool))

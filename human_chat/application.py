@@ -107,6 +107,8 @@ class HumanChatApplication:
         self._tool_registry = tool_registry
         self._voice = voice
         self._memory_worker = memory_worker
+        # A checkpoint proves an interrupt exists, not that this instance offered the approval.
+        self._live_review_ids: dict[str, str] = {}
 
     def status(self) -> ApplicationStatus:
         return ApplicationStatus(
@@ -211,6 +213,11 @@ class HumanChatApplication:
         snapshot = self._read_session_snapshot(session)
         for pending in snapshot.interrupts:
             if isinstance(pending.value, dict):
+                actions = pending.value.get("action_requests", [])
+                if (any(action["name"] != "ask_user" for action in actions)
+                        and self._live_review_ids.get(session.id) != pending.id):
+                    self.discard_pending_turn(session.id)
+                    return None
                 return {**pending.value, "interrupt_id": pending.id}
         if not snapshot.interrupts and snapshot.next in (("run_react_agent",), ("execute_plan_step",)):
             source = snapshot.values.get("input_source")
@@ -230,6 +237,7 @@ class HumanChatApplication:
         clears pending Graph tasks while retaining the committed message history.
         """
         session = self.get_session(session_id)
+        self._live_review_ids.pop(session_id, None)
         config = _graph_config(session.thread_id)
         snapshot = self._graph.get_state(config)
         if self._memory_worker is not None:
@@ -275,11 +283,13 @@ class HumanChatApplication:
         control: RunControl,
     ) -> Iterator[tuple[str, Any]]:
         session = self.get_session(session_id)
+        if self.recover_session_review(session) is None:
+            raise ValueError("当前会话没有可恢复的确认请求。")
+        self._live_review_ids.pop(session_id, None)
         yield from self._stream_graph(
             session,
             Command(resume={"decisions": value["decisions"]}),
             control=control,
-            legacy_review_names=value.get("legacy_review_names"),
         )
 
     def _stream_graph(
@@ -288,12 +298,9 @@ class HumanChatApplication:
         request: SourceMessage | Command,
         *,
         control: RunControl,
-        legacy_review_names: list[str] | None = None,
     ) -> Iterator[tuple[str, Any]]:
         # Before registration and failure cleanup: a rejected input has no checkpoint.
         context: dict[str, Any] = {"work_dir": require_workspace(session.id)}
-        if legacy_review_names:
-            context["legacy_review_names"] = legacy_review_names
         question = None
         if isinstance(request, SourceMessage):
             question = request.content
@@ -314,6 +321,8 @@ class HumanChatApplication:
             ):
                 if mode == "values" and isinstance(data, dict):
                     latest_state = data
+                if mode == "updates" and data.get("__interrupt__"):
+                    self._live_review_ids[session.id] = data["__interrupt__"][0].id
                 yield mode, data
             if self._memory_worker is not None:
                 snapshot = self._graph.get_state(_graph_config(session.thread_id))

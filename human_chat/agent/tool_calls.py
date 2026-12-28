@@ -129,7 +129,8 @@ def _prepare_call(record, args, work_dir, settings):
 
 def _approval(call, record, work_dir):
     delta = record.get("additional")
-    if not record["requires_confirmation"] and not (delta and (delta.filesystem or delta.network_reason)):
+    if (record["execution_mode"] not in {"mcp_stdio", "mcp_remote"}
+            and not record["requires_confirmation"] and not (delta and (delta.filesystem or delta.network_reason))):
         return None
     name, args = call["name"], call["args"]
     if record["execution_mode"] != "sandbox":
