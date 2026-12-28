@@ -10,10 +10,6 @@
       },
       "include_tools": [],
       "exclude_tools": [],
-      "default_policy": {
-        "requires_confirmation": true
-      },
-      "tool_policies": {},
       "startup_timeout_seconds": 15,
       "tool_timeout_seconds": 60
     },
@@ -30,10 +26,6 @@
       },
       "include_tools": [],
       "exclude_tools": [],
-      "default_policy": {
-        "requires_confirmation": true
-      },
-      "tool_policies": {},
       "startup_timeout_seconds": 20,
       "tool_timeout_seconds": 60
     }

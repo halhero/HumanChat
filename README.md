@@ -56,8 +56,8 @@ HumanChat/
     voice/                    # STT, TTS, and optional local TTS process lifecycle
     mcp_*.py                  # MCP configuration and providers
     session_*.py              # Session model, repository contract and JSON persistence
-    tool_registry.py          # Live tool registrations, policies and source availability
-    local_tools/              # Bundled tool declarations and their implementations
+    tool_registry.py          # Live, ordered registry of tool registrations
+    local_tools/              # Restricted file worker
   web/                        # React, TypeScript, Vite frontend
   tests/                      # Current backend regression tests
   资料/                       # Design and change records
@@ -163,7 +163,8 @@ GET  /sessions/{session_id}            read metadata and message history
 GET  /sessions/{session_id}/turn       recover active or checkpointed review state
 POST /sessions/{session_id}/turns      start a turn as an SSE response
 GET  /turns/{turn_id}                  read active or retained turn status
-POST /turns/{turn_id}/decision         resume a review as an SSE response
+POST /turns/{turn_id}/reviews/{item_id}/decision  accept one live answer or approval
+POST /turns/{turn_id}/decision         resume a graph interrupt as an SSE response
 POST /turns/{turn_id}/cancel           request cooperative cancellation
 GET  /voice/capabilities               discover optional speech features
 POST /voice/transcriptions             upload audio and receive text
@@ -171,17 +172,18 @@ POST /voice/speech                     synthesize text as audio
 ```
 
 Conversation streams send stable public events such as `turn.progress`,
-`message.completed`, `review.required`, `turn.completed`, `turn.cancelled`, and
+`message.completed`, `review.updated`, `review.required`, `turn.completed`, `turn.cancelled`, and
 `turn.failed`. Internal graph state and routine tool-call traces are not part of the
 browser contract. The response header `X-Turn-ID` identifies the turn for status,
 review, and cancellation requests.
 
-On reload, the browser queries the session's current turn rather than trusting a locally
-cached turn id. Pending tool reviews are recovered from persistent LangGraph
-checkpoints after a backend restart. A recovered review receives a new HTTP turn id;
-the session id and checkpoint remain unchanged. Cancelling a pending phase clears its
-Graph continuation without executing unapproved tools. Automatic memory maintenance has
-no review phase and does not keep the conversation turn open.
+Both views consume `review.updated` snapshots on the original stream. An item
+decision acknowledges one item; it does not open a new stream or wait for the
+other cards. Each expires five minutes after registration. Only explicit clicks
+can approve an operation. An answer is not permission. Stopping cancels the turn,
+not just a card. Disconnects and restarts do not replay pending tool calls.
+Only a genuine LangGraph interrupt uses `review.required` and the turn-level
+decision endpoint. Automatic memory maintenance has no review phase.
 
 ## Character
 
@@ -368,16 +370,25 @@ the subsequent removal of manual management and obsolete approval compatibility.
 
 ## Tools And MCP
 
-The Graph receives all tools from one `ToolRegistry`. Local project tools are available by
-default; optional MCP tools use the same registration and safety policy model.
+Both ReAct and plan steps start from the live `ToolRegistry`. Bundled tools
+are bound explicitly in `tool_resources.py`: `ask_user`, `read` (files and directory
+pages), `write`, `edit`, and `shell` only after a successful PowerShell probe.
+Search file contents by reading relevant pages or using an available shell.
+Relative paths use the current session's working directory. Reads are not
+limited to that directory: the account's ordinary local read access applies,
+minus protected paths. Do not assume arbitrary credential files are recognized.
+Writes and edits require individual approval. Restricted built-ins have a
+120-second execution limit, separate from the decision timeout. If a result
+is uncertain, check the target before considering another attempt.
 
-To add a bundled tool, declare a top-level function in a module under
-`human_chat/local_tools/` with LangChain's `@tool` or `@tool("public_name")`.
-The optional `metadata["humanchat_policy"]` accepts the boolean
-`requires_confirmation` (default true). No registry list or package
-import needs editing. The current graph executes local tools synchronously.
+Planning and replanning receive the user's original request, its resolved
+meaning and a snapshot of names and descriptions. There is no separate tool
+embedding index. Explicit answers during a plan are available to subsequent
+steps and replanning in that turn, not appended as long-term memory evidence.
 
-Enable MCP after copying the example configuration:
+Copy the example configuration if no local configuration exists. Both example
+servers are disabled. In the local copy, set `enabled` to `true` only for the
+servers you trust and configure their connections. Then enable MCP:
 
 ```powershell
 Copy-Item config/mcp_servers.example.json config/mcp_servers.json
@@ -395,8 +406,14 @@ or IDE that launches HumanChat. From that same environment check
 `where.exe wxc-exec.exe` and `wxc-exec.exe --probe` (tested with 1.2.0).
 HumanChat does not install it or fall back to host execution. Without it,
 local stdio discovery and restricted tools fail; text chat and address-based
-MCP do not require MXC. The new built-in file/shell executors are not yet
-the default graph tools.
+MCP do not require MXC. File calls return errors with the original call ID if
+MXC is missing. A failed probe omits shell, not the other built-ins.
+
+The disabled filesystem example needs an installed Node/npm distribution
+including `npx.cmd` and `HUMANCHAT_MCP_FILESYSTEM_ROOT` set to an accessible
+absolute directory. Its argument does not grant access. Discovery can still
+fail when a runtime needs Windows UI calls blocked by the default policy.
+A working host command is not proof that the restricted process can start.
 
 Enable only trusted local servers. Discovery itself starts the service before
 any tool approval. Its preset allows reading Desktop and Documents, writing
@@ -417,7 +434,7 @@ Completed:
 1. FastAPI process foundation and managed application lifespan.
 2. Application-owned resources and removal of the obsolete CLI/audio execution path.
 3. Session/history APIs, SSE conversation turns, cooperative cancellation, and LangGraph
-   interrupt review.
+   interrupts alongside live per-item approvals and questions.
 4. A compact React frontend with session navigation, streaming replies, cancellation,
    review dialogs, and responsive mobile layout.
 5. Browser-based recording, audio-file transcription, per-message speech playback, and
