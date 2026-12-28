@@ -1209,6 +1209,36 @@ def test_cancelled_tool_review_does_not_return_from_checkpoint(monkeypatch, tmp_
     asyncio.run(run())
 
 
+def test_project_tools_exclude_active_environment_file(monkeypatch, tmp_path):
+    from human_chat.local_tools import project_files
+
+    root = tmp_path / "project"
+    root.mkdir()
+    active = root / "active.env"
+    active.write_text("needle=private-sentinel", encoding="utf-8")
+    (root / "notes.txt").write_text("needle=public", encoding="utf-8")
+    monkeypatch.setattr(project_files, "PROJECT_ROOT", root)
+    settings = isolated_settings(tmp_path)
+    settings._dotenv_path = active
+    settings.react_tool_call_limit = 4  # Tool discovery plus the three project file tools.
+    stub_embeddings(monkeypatch)
+    calls = AIMessage(content="", tool_calls=[
+        {"id": "read", "name": "read_project_file", "args": {"path": "active.env"}},
+        {"id": "search", "name": "search_project_text", "args": {"query": "needle"}},
+        {"id": "list", "name": "list_project_files", "args": {}},
+    ])
+    model = FakeChatModel([discover(), calls, AIMessage(content="done")])
+    monkeypatch.setattr(graph_module, "create_chat_model", lambda _: model)
+    character = Character(id="test", name="test", system_prompt="test", reply_language="zh")
+    with open_human_chat_application(settings, character=character) as app:
+        session = app.create_session()
+        list(app.stream_turn(session.id, "project", control=RunControl()))
+    results = {m.tool_call_id: m.content for m in model.calls[-1] if isinstance(m, ToolMessage)}
+    assert "private-sentinel" not in results["read"] and "不允许" in results["read"]
+    assert results["search"] == "notes.txt:1: needle=public"
+    assert results["list"] == "notes.txt"
+
+
 @pytest.mark.parametrize(
     ("decision", "expected_calls"),
     [("approve", 1), ("reject", 0)],

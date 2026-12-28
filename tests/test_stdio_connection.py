@@ -146,6 +146,8 @@ def test_stdio_discovery_retry_and_approved_calls_use_separate_connections(tmp_p
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows npm layout")
 def test_only_npx_shim_selects_its_node_cli_without_shell(tmp_path, monkeypatch):
+    import _winapi
+
     from human_chat.tool_permissions import mcp_run_root
 
     runtime = tmp_path / "node with spaces"
@@ -172,10 +174,31 @@ def test_only_npx_shim_selects_its_node_cli_without_shell(tmp_path, monkeypatch)
         with pytest.raises(SandboxError):
             with sandboxed_connection(Settings(), {**connection, "command": name}):
                 pytest.fail("unexpected wrapper")
+    # A file symlink requires a Windows privilege not available on every test host.
+    outside = tmp_path / "external.exe"
+    outside.touch()
+    resolve = Path.resolve
+    with monkeypatch.context() as patch:
+        def redirected(path, **kwargs):
+            return outside if path == runtime / "node.exe" else resolve(path, **kwargs)
+
+        patch.setattr(Path, "resolve", redirected)
+        with pytest.raises(SandboxError, match="链接"):
+            with sandboxed_connection(Settings(), connection):
+                pytest.fail("redirected node executable")
     cli.unlink()
     with pytest.raises(SandboxError, match="npx-cli"):
         with sandboxed_connection(Settings(), connection):
             pytest.fail("incomplete npm installation")
+
+    other = tmp_path / "outside"
+    other.mkdir()
+    (other / cli.name).touch()
+    cli.parent.rmdir()
+    _winapi.CreateJunction(str(other), str(cli.parent))
+    with pytest.raises(SandboxError, match="链接"):
+        with sandboxed_connection(Settings(), connection):
+            pytest.fail("redirected npm CLI")
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows Python layout")

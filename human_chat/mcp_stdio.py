@@ -28,7 +28,9 @@ def _service_command(command: str, args: list[str], cwd: Path, env: dict[str, st
         node = program.with_name("node.exe")
         if not node.is_file() or not cli.is_file():
             raise SandboxError("npx 安装不完整：缺少同一安装目录的 node.exe 或 npm/bin/npx-cli.js")
-        return node.resolve(strict=True), [str(cli), *args], npm
+        if cli.resolve(strict=True) != cli:
+            raise SandboxError("无法限定 npx 入口链接的范围")
+        return node, [str(cli), *args], npm
     if program.suffix.lower() != ".exe" or not program.is_file():
         raise SandboxError("本地 MCP 需要可由 MXC 直接启动的可执行程序")
     return program, args, None

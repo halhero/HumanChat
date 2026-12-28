@@ -301,6 +301,8 @@ class HumanChatApplication:
     ) -> Iterator[tuple[str, Any]]:
         # Before registration and failure cleanup: a rejected input has no checkpoint.
         context: dict[str, Any] = {"work_dir": require_workspace(session.id)}
+        if self._settings._dotenv_path is not None:
+            context["dotenv_path"] = self._settings._dotenv_path.resolve()
         question = None
         if isinstance(request, SourceMessage):
             question = request.content
