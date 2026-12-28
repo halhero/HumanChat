@@ -2,6 +2,7 @@
 
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -141,3 +142,72 @@ def test_stdio_discovery_retry_and_approved_calls_use_separate_connections(tmp_p
         assert os.environ.get("USERNAME") == baseline.get("USERNAME")
     finally:
         bridge.close()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows npm layout")
+def test_only_npx_shim_selects_its_node_cli_without_shell(tmp_path, monkeypatch):
+    from human_chat.tool_permissions import mcp_run_root
+
+    runtime = tmp_path / "node with spaces"
+    npm = runtime / "node_modules/npm"
+    cli = npm / "bin/npx-cli.js"
+    cli.parent.mkdir(parents=True)
+    cli.touch()
+    (runtime / "node.exe").touch()
+    (runtime / "npx.cmd").touch()
+    (runtime / "other.cmd").touch()
+    (tmp_path / "wxc-exec.exe").touch()
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr("human_chat.tool_permissions._known_folder", lambda _: None)
+    connection = dict(transport="stdio", command="npx", args=["--offline", "a b", "x&y"],
+                      env={"PATH": str(runtime)}, cwd=str(tmp_path))
+    with sandboxed_connection(Settings(), connection) as launch:
+        config = json.loads(Path(launch["args"][0]).read_text(encoding="utf-8"))
+        assert config["process"]["commandLine"] == subprocess.list2cmdline(
+            [str(runtime / "node.exe"), str(cli), *connection["args"]])
+        fs = config["filesystem"]
+        assert str(npm) in fs["readonlyPaths"] and str(runtime) not in fs["readonlyPaths"]
+        assert str(tmp_path) not in fs["readonlyPaths"] and str(mcp_run_root()) in fs["deniedPaths"]
+    for name in ("other.cmd", "missing-npx"):
+        with pytest.raises(SandboxError):
+            with sandboxed_connection(Settings(), {**connection, "command": name}):
+                pytest.fail("unexpected wrapper")
+    cli.unlink()
+    with pytest.raises(SandboxError, match="npx-cli"):
+        with sandboxed_connection(Settings(), connection):
+            pytest.fail("incomplete npm installation")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Python layout")
+def test_stdio_uses_configured_python_not_humanchat_prefix(tmp_path, monkeypatch):
+    import _winapi
+
+    from human_chat.tool_permissions import PermissionDenied, mcp_run_root, stdio_policy
+
+    base = tmp_path / "other Python"
+    env = tmp_path / "service"
+    (base / "Lib/encodings").mkdir(parents=True)
+    (base / "Lib/encodings/__init__.py").touch()
+    (base / "DLLs").mkdir()
+    (base / "python313.dll").touch()
+    (base / "python3-other.dll").mkdir()
+    (base / "python.exe").touch()
+    (env / "Scripts").mkdir(parents=True)
+    (env / "Scripts/python.exe").touch()
+    (env / "Lib").mkdir()
+    (env / "pyvenv.cfg").write_text(f"home = {base}\n", encoding="utf-8")
+    monkeypatch.setattr("human_chat.tool_permissions._known_folder", lambda _: None)
+    for program in (base / "python.exe", env / "Scripts/python.exe"):
+        policy = stdio_policy(Settings(), program, mcp_run_root() / "probe/tmp")
+        for path in (base / "python.exe", base / "python313.dll", base / "Lib", base / "DLLs"):
+            assert policy.rule_for(path).access == "read"
+        assert policy.rule_for(base / "unrelated").access == "none"
+        assert policy.rule_for(base / "python3-other.dll/private").access == "none"
+        assert policy.rule_for(env / "Lib").access == ("read" if program.is_relative_to(env) else "none")
+
+    unrelated = tmp_path / "unrelated"
+    unrelated.mkdir()
+    (env / "Lib").rmdir()
+    _winapi.CreateJunction(str(unrelated), str(env / "Lib"))
+    with pytest.raises(PermissionDenied, match="链接"):
+        stdio_policy(Settings(), env / "Scripts/python.exe", mcp_run_root() / "probe/tmp")

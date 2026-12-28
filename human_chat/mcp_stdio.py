@@ -14,6 +14,26 @@ from human_chat.sandbox import SandboxError, mxc_config
 from human_chat.tool_permissions import PermissionDenied, mcp_run_root, resolve_target, stdio_policy
 
 
+def _service_command(command: str, args: list[str], cwd: Path, env: dict[str, str]):
+    if os.path.dirname(command):
+        command = str(resolve_target(command, cwd))
+    executable = shutil.which(command, path=env.get("PATH"))
+    if not executable:
+        raise SandboxError(f"找不到本地 MCP 程序：{command}")
+    program = resolve_target(executable).resolve(strict=True)
+    if program.name.lower() == "npx.cmd":
+        # Use npm's installed CLI, never cmd.exe or an argument-derived script grant.
+        npm = program.parent / "node_modules/npm"
+        cli = npm / "bin/npx-cli.js"
+        node = program.with_name("node.exe")
+        if not node.is_file() or not cli.is_file():
+            raise SandboxError("npx 安装不完整：缺少同一安装目录的 node.exe 或 npm/bin/npx-cli.js")
+        return node.resolve(strict=True), [str(cli), *args], npm
+    if program.suffix.lower() != ".exe" or not program.is_file():
+        raise SandboxError("本地 MCP 需要可由 MXC 直接启动的可执行程序")
+    return program, args, None
+
+
 @contextmanager
 def sandboxed_connection(settings: Settings, connection: dict):
     """The SDK launches only wxc-exec. The original cwd and env belong to the service."""
@@ -25,7 +45,6 @@ def sandboxed_connection(settings: Settings, connection: dict):
         raise SandboxError(f"本地 MCP 启动目录不可用：{cwd}")
     env = get_default_environment()
     env.update({key.upper(): value for key, value in (connection.get("env") or {}).items()})
-    command = connection["command"]
     runs = mcp_run_root()
     runs.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=runs) as directory:
@@ -34,18 +53,11 @@ def sandboxed_connection(settings: Settings, connection: dict):
         temp.mkdir()
         env.update(dict.fromkeys(("TEMP", "TMP", "TMPDIR"), str(temp)))
         try:
-            if os.path.dirname(command):
-                command = str(resolve_target(command, cwd))
-            executable = shutil.which(command, path=env.get("PATH"))
-            if not executable:
-                raise SandboxError(f"找不到本地 MCP 程序：{command}")
-            program = resolve_target(executable).resolve(strict=True)
-            if program.suffix.lower() != ".exe" or not program.is_file():
-                raise SandboxError("本地 MCP 需要可由 MXC 直接启动的可执行程序")
-            policy = stdio_policy(settings, program, temp)
+            program, args, npm = _service_command(connection["command"], connection["args"], cwd, env)
+            policy = stdio_policy(settings, program, temp, npm=npm)
         except PermissionDenied as exc:
             raise SandboxError(str(exc)) from exc
-        config = mxc_config([str(program), *connection["args"]], policy, cwd, env)
+        config = mxc_config([str(program), *args], policy, cwd, env)
         # Never place the launch document (including service env) inside the writable directory.
         config_path = root / "launch.json"
         config_path.write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")

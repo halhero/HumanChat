@@ -3,7 +3,6 @@
 import ctypes
 import os
 import stat
-import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
 from uuid import UUID
@@ -159,7 +158,32 @@ def _known_folder(folder_id: str) -> Path | None:
         ctypes.windll.ole32.CoTaskMemFree(result)
 
 
-def stdio_policy(settings: Settings, program: Path, temp: Path) -> PermissionPolicy:
+def _python_dependencies(program: Path) -> tuple[list[Path], tuple[Path, ...]]:
+    base = program.parent
+    dependencies = []
+    enumerate_only = ()
+    # A Windows venv launcher uses pyvenv.cfg to find the base interpreter.
+    venv = base.parent
+    cfg = venv / "pyvenv.cfg"
+    if base.name.lower() == "scripts" and cfg.is_file():
+        for line in cfg.read_text(encoding="utf-8").splitlines():
+            key, sep, value = line.partition("=")
+            if sep and key.strip().lower() == "home":
+                base = resolve_target(value.strip())
+                break
+        else:
+            raise PermissionDenied("本地 MCP 的 pyvenv.cfg 缺少 home")
+        dependencies.extend([cfg, venv / "Lib", base / "python.exe"])
+        enumerate_only = (base,)
+    if not (base / "Lib/encodings/__init__.py").is_file():
+        raise PermissionDenied("无法确认本地 MCP 的 Python 运行库目录")
+    dependencies.extend([base / "Lib", base / "DLLs"])
+    for pattern in ("python3*.dll", "vcruntime*.dll", "zlib.dll"):
+        dependencies.extend(path for path in base.glob(pattern) if path.is_file())
+    return dependencies, enumerate_only
+
+
+def stdio_policy(settings: Settings, program: Path, temp: Path, *, npm: Path | None = None) -> PermissionPolicy:
     """Only executable dependencies and the three selected folders, never cwd or arguments."""
     home = Path.home()
     rules = []
@@ -169,17 +193,11 @@ def stdio_policy(settings: Settings, program: Path, temp: Path) -> PermissionPol
             rules.append(PathRule(directory, access, access))
     dependencies = [program]
     enumerate_only = ()
-    base, prefix = Path(sys.base_prefix), Path(sys.prefix)
-    base_python = base / "python.exe"
-    if program in (Path(sys.executable).resolve(), base_python):
-        dependencies.extend([base / "Lib", base / "DLLs"])
-        for pattern in ("python*.dll", "vcruntime*.dll", "zlib.dll"):
-            dependencies.extend(base.glob(pattern))
-        if prefix != base and program != base_python:
-            # The Windows venv launcher queries its base directory before
-            # starting python.exe. It does not need to read the entire prefix.
-            enumerate_only = (base,)
-            dependencies.extend([prefix / "pyvenv.cfg", prefix / "Lib", base_python])
+    if program.name.lower() == "python.exe":
+        libraries, enumerate_only = _python_dependencies(program)
+        dependencies.extend(libraries)
+    if npm is not None:
+        dependencies.append(npm)
     rules.extend(PathRule(path, "read", "read") for path in dependencies)
     policy = PermissionPolicy(
         rules=tuple(rules), default_access="none", public_egress=True,
@@ -189,6 +207,8 @@ def stdio_policy(settings: Settings, program: Path, temp: Path) -> PermissionPol
     )
     for path in dependencies:
         policy.rule_for(path)
+        if path.resolve(strict=True) != path:
+            raise PermissionDenied("无法限定本地 MCP 运行依赖链接的授权范围")
     return policy.with_temp(temp)
 
 

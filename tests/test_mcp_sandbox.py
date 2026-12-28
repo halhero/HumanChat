@@ -27,15 +27,20 @@ pytestmark = pytest.mark.skipif(sys.platform != "win32" or not shutil.which("wxc
                                  reason="requires Windows and signed MXC on PATH")
 
 
+# MXC derives the child's package TEMP from LOCALAPPDATA. Only the peer needs
+# the OS value; conftest still redirects all HumanChat workspaces and run roots.
+WINDOWS_LOCAL = os.environ.get("LOCALAPPDATA")
+
 # The protocol peer needs no GUI imports. All observations are written under the fake Downloads.
 PEER = r"""
 import json,os,sys,time
 from pathlib import Path
 folder = Path(sys.argv[1])
 report = folder / (str(os.getpid()) + ".json")
-temp = Path(os.environ["TMPDIR"])
-(temp / "test").write_bytes(b"temporary")
-data = dict(pid=os.getpid(), tmp=str(temp), cwd=os.getcwd(), service=os.environ["INSTANCE"],
+temps = {key: os.environ[key] for key in ("TEMP", "TMP", "TMPDIR")}
+for key, path in temps.items():
+    (Path(path) / key).write_bytes(b"temporary")
+data = dict(pid=os.getpid(), tmp=temps["TMPDIR"], temps=temps, cwd=os.getcwd(), service=os.environ["INSTANCE"],
             visible=os.getenv("UNRELATED"), checks={}, requests=[])
 for value in sys.argv[2:]:
     path = Path(value)
@@ -102,7 +107,7 @@ def _server(folder, *files, env=None, timeout=10):
     return McpServerConfig(
         connection={"transport": "stdio", "command": sys.executable, "args": [
             "-I", "-S", "-u", "-c", PEER, str(folder), *map(str, files),
-        ], "env": {"INSTANCE": "one", **(env or {})}},
+        ], "env": {"INSTANCE": "one", "LOCALAPPDATA": WINDOWS_LOCAL, **(env or {})}},
         default_policy={"requires_confirmation": False}, tool_timeout_seconds=timeout,
     )
 
@@ -113,6 +118,9 @@ def _records(folder):
 
 def _check_released(reports, count):
     assert len(reports) == count and len({r["tmp"] for r in reports}) == count
+    for key in ("TEMP", "TMP", "TMPDIR"):
+        paths = {Path(r["temps"][key]) for r in reports}
+        assert len(paths) == count and not any(path.exists() for path in paths)
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.OpenProcess.restype = ctypes.c_void_p
     for report in reports:
@@ -127,20 +135,24 @@ def _check_released(reports, count):
             assert ctypes.get_last_error() == 87  # No such PID.
 
 
-def test_real_stdio_checks_access_and_starts_only_approved_calls(tmp_path, folders):
+@pytest.mark.parametrize("program", [sys.executable, str(Path(sys.base_prefix) / "python.exe")],
+                         ids=["active", "base"])
+def test_real_stdio_checks_access_and_starts_only_approved_calls(tmp_path, folders, program):
     desktop, docs, downloads = folders
     files = [p / "sample" for p in (*folders, tmp_path)] + [downloads / "secret.db"]
     for path in files:
         path.write_bytes(b"original")
     settings = Settings(memory_path=files[-1], mcp_config_path=tmp_path / "mcp.json")
     expected = ["read", "read", "read_write", "none", "none"]
-    policy = permissions.stdio_policy(settings, Path(sys.executable).resolve(), permissions.mcp_run_root() / "test/tmp")
+    policy = permissions.stdio_policy(settings, Path(program).resolve(), permissions.mcp_run_root() / "test/tmp")
     assert [policy.rule_for(p).access for p in files[:-1]] == expected[:-1]
     with pytest.raises(permissions.PermissionDenied):
         policy.rule_for(files[-1])
     builtin = permissions.builtin_policy(settings, tmp_path / "sessions/one", shell=False)
     assert builtin.rule_for(files[3]).access == "read"
-    connection = resolve_mcp_connection("docs", _server(downloads, *files), tmp_path)
+    server = _server(downloads, *files)
+    server.connection["command"] = program
+    connection = resolve_mcp_connection("docs", server, tmp_path)
     with sandboxed_connection(settings, connection) as launch:
         config = json.loads(Path(launch["args"][0]).read_text(encoding="utf-8"))
         fs = config["filesystem"]
@@ -152,7 +164,7 @@ def test_real_stdio_checks_access_and_starts_only_approved_calls(tmp_path, folde
     try:
         registry = ToolRegistry()
         provider = McpToolProvider(settings, bridge, concurrency=1, environment={})
-        bridge.run(provider.publish(registry, {"docs": _server(downloads, *files)}), timeout=25, operation="publish")
+        bridge.run(provider.publish(registry, {"docs": server}), timeout=25, operation="publish")
         _check_released(_records(downloads), 1)
         entry, = registry.registrations()
         assert entry.original_name == "echo.text" and entry.name.startswith("docs_echo_text__")
