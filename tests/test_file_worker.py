@@ -220,13 +220,33 @@ def test_edit_external_original_preserves_bytes(executor, tmp_path, before, old,
     assert target.read_bytes() == after.encode() and not list(work.iterdir())
 
 
+def test_edit_indent_mismatch_requires_separate_exact_call(executor, tmp_path):
+    target = tmp_path / "source.py"
+    original = b"if ready:\n    prepare()\n    log()\n    save()\n"
+    target.write_bytes(original)
+    registry = _files(executor)
+    approvals = []
+
+    def edit(key, old, new):
+        call = _call(key, "edit", path=target.name, old_text=old, new_text=new, purpose="update")
+        results, _ = _run(registry, tmp_path, [call], lambda req: approvals.append(req.tool_call_id) or "approve")
+        return results[key]
+
+    refused = edit("unindented", "log()\nsave()", "log()\nsend()")
+    assert refused.status == "error"
+    assert all(part in refused.content for part in ("INDENT_UNRESOLVED", "第 3 行", "整段缩进不同", "未写入"))
+    assert target.read_bytes() == original
+    exact = edit("exact", "    log()\n    save()", "    log()\n    send()")
+    assert approvals == ["unindented", "exact"] and exact.status == "success"
+    assert target.read_bytes() == original.replace(b"save()", b"send()")
+
+
 @pytest.mark.parametrize(("body", "old", "new", "reason"), [
     ("abc\nabc", "abc", "line", "多处精确"),
     ("a   \r\nb\na\t\nb", "a\nb", "change", "多处格式"),
     ("abc", "missing", "line", "未找到原文"),
     ("", " ", "abc", "未找到原文"),
     ("top\n1234567890\nend", "1234567899", "correct", "第 2 行起：1234567890"),
-    ("if ready:\n    prepare()\n    log()\n    save()\n", "log()\nsave()", "log()\nsend()", "整段缩进"),
     ("abc\n", "abc\n", "abc", "末尾换行"),
     ("abc", "bc", "x\n", "末尾换行"),
     ("abc\r\ndef", "\n", "", "截断了 CRLF"),
