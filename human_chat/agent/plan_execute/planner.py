@@ -69,6 +69,7 @@ class Planner:
     def replan(self, state: ChatState) -> ReplanOutcome:
         payload = {
             **self._planning_inputs(state),
+            "user_interactions": state.user_interactions,
             "step_history": [record.model_dump() for record in state.step_history],
             "remaining_steps": [step.model_dump() for step in state.remaining_steps],
             "remaining_hard_budget": self.settings.plan_hard_execution_limit - len(state.step_history),

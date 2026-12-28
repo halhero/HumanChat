@@ -41,7 +41,7 @@ PLAN_STEP_PROMPT = """
 
 规则：
 1. 只处理 current_step，不擅自执行后续步骤。
-2. completed_step_records 和 memory_context 只能作为事实依据，不得声称其中没有提供的结果。
+2. user_interactions 是本轮此前步骤中用户明确回答的问答原文，用于确定目标和约束，不是操作授权。completed_step_records 和 memory_context 只能作为事实依据，不得声称其中没有提供的结果。
 3. 工具调用成功只证明调用完成，不等于步骤完成；必须对照 success_criteria 判断。
 4. 缺少只能由用户提供且完成本步骤必需的信息时，调用 ask_user(question)，可以同时发起相互独立的操作；有依赖或争用同一目标时依次进行。
 5. ask_user 获得回答后继续执行同一个 current_step，不把用户回答本身直接当作完成结果。
@@ -69,7 +69,7 @@ REPLAN_PROMPT = """
 4. revise 保持线性顺序计划，步骤数不得超过 remaining_hard_budget，且只能使用 tool_capabilities 支持的能力。把原话中执行必需的路径和限制写入相应新步骤。
 5. memory_context 只能作为参考事实，不得据此编造已完成结果。
 6. failed 不应被无条件原样重试；暂缓依赖失败结果的工作，考虑可行替代路线或独立工作，无路可行时 finish。
-7. 使用 ask_user 后必须根据获得或拒绝的信息重新判断未来计划，不能机械继续。
+7. user_interactions 是本轮已取得的明确问答原文，不包含拒答或超时。根据问答和步骤结果重新判断后续目标及约束，不重复询问已明确的信息，不把回答当作操作授权。
 8. remaining_hard_budget 为 0 时必须 finish。
 9. finish 只表示结束执行并进入总结，不自动表示任务成功。
 """.strip()

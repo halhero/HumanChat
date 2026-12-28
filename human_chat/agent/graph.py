@@ -60,8 +60,6 @@ def build_graph(
                                 session_id=str(config.get("configurable", {}).get("thread_id", "standalone")))
         if source.user_id != settings.memory_user_id or source.role != "user":
             raise ValueError("Input source does not match the configured user")
-        # 这些字段属于“当前一轮提问”的临时执行状态。每次新提问都清空审批结果，
-        # 防止上一轮对某个工具的批准被错误复用于下一轮调用。
         return {
             "input_source": source.model_dump(mode="json"),
             "resolved_request": "",
@@ -71,6 +69,7 @@ def build_graph(
             "assistant_text": "",
             "remaining_steps": [],
             "step_history": [],
+            "user_interactions": [],
             "step_used_ask_user": False,
             "plan_end_reason": None,
         }

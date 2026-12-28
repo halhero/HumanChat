@@ -1,4 +1,4 @@
-from typing import Annotated, Any
+from typing import Annotated, Any, TypedDict
 
 from langgraph.graph import add_messages
 from pydantic import BaseModel, Field
@@ -9,6 +9,11 @@ from human_chat.execution import (
     PlanStep,
     StepExecutionRecord,
 )
+
+
+class UserInteraction(TypedDict):
+    question: str
+    answer: str
 
 
 class ChatState(BaseModel):
@@ -22,5 +27,6 @@ class ChatState(BaseModel):
     assistant_text: str = ""
     remaining_steps: list[PlanStep] = Field(default_factory=list)
     step_history: list[StepExecutionRecord] = Field(default_factory=list)
+    user_interactions: list[UserInteraction] = Field(default_factory=list)
     step_used_ask_user: bool = False
     plan_end_reason: PlanEndReason | None = None

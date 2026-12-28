@@ -1212,6 +1212,71 @@ def test_cancelled_tool_review_does_not_return_from_checkpoint(monkeypatch, tmp_
     asyncio.run(run())
 
 
+def test_step_over_limit_keeps_answer_for_replanning(monkeypatch):
+    from human_chat.agent.ask_user import ask_user
+    from human_chat.conversation.interactions import UserInputResult
+
+    def ask(key):
+        return AIMessage(content="", tool_calls=[{"name": "ask_user", "id": key, "args": {"question": "目标？"}}])
+
+    model = FakeChatModel([ask("first"), ask("over"), AIMessage(content="未完成")], [
+        {"outcome": "resolved", "resolved_request": "处理", "execution_mode": "plan_execute"},
+        {"steps": [{"instruction": "询问", "success_criteria": "完成", "review_after": False}]},
+        {"outcome": "finish"},
+    ])
+    registry = ToolRegistry([RegisteredTool(ask_user, "builtin", ToolPolicy(requires_confirmation=False))])
+    graph = _build_test_graph(monkeypatch, model, registry, settings=Settings(plan_step_tool_call_limit=1))
+    asked = []
+
+    def reply(request):
+        asked.append(request.tool_call_id)
+        return UserInputResult("respond", "甲目录")
+
+    state = graph.invoke({"question": "处理"}, context={**_graph_context(), "request_user_input": reply})
+    assert asked == ["first"] and state["step_history"][0].result.status == "failed"
+    payload = json.loads(model.structured_calls[-1][1][-1].content)
+    assert payload["user_interactions"] == [{"question": "目标？", "answer": "甲目录"}]
+
+
+def test_answer_does_not_authorize_write_and_stop_clears_it(monkeypatch, tmp_path):
+    def call(key, name, **args):
+        return AIMessage(content="", tool_calls=[{"name": name, "id": key, "args": args}])
+
+    model = FakeChatModel([
+        call("ask", "ask_user", question="文件名？"),
+        call("submit", "StepResultSubmission", status="completed", result="已取得"),
+        call("save", "write", path="target.txt", purpose="保存", content="hello"),
+    ], [
+        {"outcome": "resolved", "resolved_request": "确认后写入", "execution_mode": "plan_execute"},
+        {"steps": [{"instruction": action, "success_criteria": "完成", "review_after": False}
+                   for action in ("询问文件名", "写入")]},
+        {"outcome": "continue"},
+    ])
+    monkeypatch.setattr(graph_module, "create_chat_model", lambda _: model)
+
+    async def run():
+        with open_human_chat_application(isolated_settings(tmp_path)) as app:
+            service = ConversationService(app)
+            session = app.create_session()
+            target = workspace_path(session.id) / "target.txt"
+            stream = await service.start_turn(session.id, "确认后写入")
+            events = service.iter_events(stream)
+            item, = await _items(events)
+            _decide(service, stream, item, "respond", message=target.name)
+            approval, = await _items(events)
+            assert approval["title"] == "确认执行 write" and not target.exists()
+            assert app._read_session_snapshot(session).values["user_interactions"] == [
+                {"question": "文件名？", "answer": target.name}
+            ]
+            await service.cancel_turn(stream.turn_id)
+            assert [e.type async for e in events][-1] == "turn.cancelled"
+            assert not target.exists()
+            assert app._read_session_snapshot(session).values["user_interactions"] == []
+            await service.shutdown()
+
+    asyncio.run(run())
+
+
 def test_successive_item_reviews_and_ephemeral_bilingual_reply(monkeypatch, tmp_path):
     calls = []
 
@@ -1341,6 +1406,9 @@ def test_ask_user_resumes_same_executor_once(monkeypatch, tmp_path, mode, choice
             assert feedback.tool_call_id == "ask-name"
             assert feedback.status == "success"
             assert feedback.content == ("HumanChat" if choice == "respond" else "用户拒绝回答本次提问。")
+            assert snapshot.values["user_interactions"] == (
+                [{"question": "请提供要使用的名称。", "answer": "HumanChat"}] if planned and choice == "respond" else []
+            )
             if planned:
                 assert len(snapshot.values["step_history"]) == 1
                 assert snapshot.values["plan_end_reason"] == ("planner_finished" if choice == "respond" else "blocked")
@@ -1348,6 +1416,54 @@ def test_ask_user_resumes_same_executor_once(monkeypatch, tmp_path, mode, choice
             await service.shutdown()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("decision", ["continue", "revise"])
+@pytest.mark.parametrize("answer", ["甲目录", "乙目录"])
+def test_only_explicit_answers_flow_to_replan_and_future_steps(monkeypatch, decision, answer):
+    from human_chat.agent.ask_user import ask_user
+    from human_chat.conversation.interactions import UserInputResult
+
+    def done(key):
+        return AIMessage(content="", tool_calls=[{"name": "StepResultSubmission", "id": key,
+                         "args": {"status": "completed", "result": "已处理"}}])
+
+    planned = {"instruction": "确认目标", "success_criteria": "有答案", "review_after": False}
+    later = {**planned, "instruction": "继续执行"}
+    revised = {**later, "instruction": "调整后执行"}
+    choices = {"a": "respond", "b": "decline", "c": "timeout", "d": "respond"}
+    ask = AIMessage(content="", tool_calls=[
+        {"name": "ask_user", "id": key, "args": {"question": "目标目录？"}} for key in choices
+    ])
+    model = FakeChatModel([ask, done("s1"), done("s2"), AIMessage(content="完成"), AIMessage(content="新回复")], [
+        {"outcome": "resolved", "resolved_request": "处理", "execution_mode": "plan_execute"},
+        {"steps": [planned, later]},
+        {"outcome": decision, **({"remaining_steps": [revised]} if decision == "revise" else {})},
+    ])
+    registry = ToolRegistry([RegisteredTool(ask_user, "builtin", ToolPolicy(requires_confirmation=False))])
+    graph = _build_test_graph(monkeypatch, model, registry, settings=Settings(plan_step_tool_call_limit=4))
+    context = _graph_context()
+
+    def reply(request):
+        choice = choices[request.tool_call_id]
+        return UserInputResult(choice, answer if choice == "respond" else None)
+
+    context["request_user_input"] = reply
+    state = graph.invoke({"question": "继续"}, context=context)
+    expected = [{"question": "目标目录？", "answer": answer}] * 2
+    assert state["user_interactions"] == expected
+    initial, replan = [json.loads(msgs[-1].content) for schema, msgs in model.structured_calls
+                       if schema in (ExecutionPlan, ReplanDecision)]
+    assert "user_interactions" not in initial
+    assert replan["user_interactions"] == expected
+    second = json.loads(model.calls[2][-1].content)
+    assert second["user_interactions"] == expected
+    assert second["current_step"] == (revised if decision == "revise" else later)
+    assert "user_interactions" not in json.loads(model.calls[3][-1].content)
+    assert answer not in str(state["messages"])
+    next_state = graph.invoke({**state, "question": "新回合", "input_source": None}, context=context)
+    assert next_state["user_interactions"] == []
+    assert answer not in str(model.calls[-1])
 
 
 def test_failed_model_turn_releases_session_for_retry(monkeypatch, tmp_path):

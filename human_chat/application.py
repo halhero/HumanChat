@@ -248,6 +248,7 @@ class HumanChatApplication:
                     "memory_context": {},
                     "remaining_steps": [],
                     "step_history": [],
+                    "user_interactions": [],
                     "step_used_ask_user": False,
                     "plan_end_reason": None,
                 },
