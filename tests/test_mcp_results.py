@@ -13,7 +13,7 @@ import langchain_mcp_adapters.sessions as sessions
 import pytest
 
 from langchain_mcp_adapters.tools import convert_mcp_tool_to_langchain_tool
-from mcp.types import CallToolResult, TextContent, Tool
+from mcp.types import AudioContent, CallToolResult, TextContent, Tool
 
 from human_chat.config import Settings
 from human_chat.mcp_config import McpServerConfig
@@ -107,6 +107,12 @@ def test_http_results_reach_model_once_and_denial_sends_no_call(tmp_path, monkey
                         assert blocks[:-1] == texts and json.loads(blocks[-1]) == data
                     if data is not None:
                         assert message.artifact == {"structured_content": data}
+                cases["malformed"] = ([], ["sensitive payload"])
+                malformed, _ = _run(registry, tmp_path, [_call("invalid", "docs_ticket", case="malformed")], decide)
+                assert received.count(("ticket", "malformed")) == 1
+                assert malformed["invalid"].status == "error" and "结果未知" in malformed["invalid"].content
+                assert "sensitive payload" not in malformed["invalid"].content
+
                 incompatible.set()
                 failed, _ = _run(registry, tmp_path, [_call("init", "docs_ticket", case="text")], decide)
                 assert failed["init"].status == "error" and "协议版本" in failed["init"].content
@@ -116,6 +122,43 @@ def test_http_results_reach_model_once_and_denial_sends_no_call(tmp_path, monkey
                 thread.join()
         failed, _ = _run(registry, tmp_path, [_call("offline", "docs_ticket", case="text")], decide)
         assert failed["offline"].status == "error" and "连接失败" in failed["offline"].content
+    finally:
+        bridge.close()
+
+
+@pytest.mark.parametrize("case", ["lost_connection", "audio", "invalid_output", "invalid_input"])
+def test_mcp_call_boundary_isolates_invalid_arguments_and_lost_results(tmp_path, case):
+    calls = []
+
+    async def invoke(name, args, **kwargs):
+        key = args["case"]
+        calls.append(key)
+        if key == "lost_connection":
+            # The SDK can connect again to fetch the output schema after tools/call.
+            raise httpx.ConnectError("tools/list failed")
+        if key == "audio":
+            return CallToolResult(content=[AudioContent(type="audio", data="YQ==", mimeType="audio/wav")])
+        if key == "invalid_output":
+            raise RuntimeError("Invalid structured content returned by tool ticket: sensitive payload")
+        return CallToolResult(content=[TextContent(type="text", text="done")])
+
+    tool = convert_mcp_tool_to_langchain_tool(SimpleNamespace(call_tool=invoke), Tool(
+        name="ticket", description="test", inputSchema={"type": "object", "properties": {
+            "case": {"type": "string", "enum": ["ok", "lost_connection", "invalid_output", "audio"]}}}))
+    server = McpServerConfig(connection={"transport": "http", "url": "http://unused"})
+    bridge = McpAsyncBridge()
+    try:
+        provider = McpToolProvider(Settings(), bridge, concurrency=1, environment={})
+        registry = ToolRegistry(provider._build_registrations("docs", server, [tool]))
+        replies, _ = _run(registry, tmp_path, [_call(k, "docs_ticket", case=k) for k in (case, "ok")],
+                          lambda _: "approve")
+        assert replies["ok"].status == "success"
+        assert replies[case].status == "error" and "sensitive payload" not in replies[case].content
+        if case == "invalid_input":
+            assert calls == ["ok"] and "未执行" in replies[case].content
+        else:
+            assert sorted(calls) == sorted([case, "ok"])
+            assert "结果未知" in replies[case].content and "未发出" not in replies[case].content
     finally:
         bridge.close()
 

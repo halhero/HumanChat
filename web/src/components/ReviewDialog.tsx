@@ -80,7 +80,7 @@ export function RunningReviewDialog({ reviews, onStop }: {
   const { item, draft, retry, error } = current;
   const sending = !!current.sending;
   const question = item.kind === "user_input";
-  return <DialogFrame
+  return <DialogFrame key={item.item_id}
     icon={question ? <MessageSquareText size={20}/> : <ShieldAlert size={20}/>}
     title={question ? "需要你的回答" : item.title}
     description={question ? item.question : "本次工具调用"}
@@ -98,7 +98,7 @@ export function RunningReviewDialog({ reviews, onStop }: {
       </nav>}
     </div>
     {question ? <label className="review-dialog__input">回答
-      <textarea key={item.item_id} value={draft} disabled={sending || !!retry}
+      <textarea value={draft} disabled={sending || !!retry}
         onChange={event => reviews.draft(event.target.value)} />
     </label> : <dl className="review-fields">
       {item.details.map(({ label, value }, i) => <div key={i}><dt>{label}</dt><dd>{value}</dd></div>)}

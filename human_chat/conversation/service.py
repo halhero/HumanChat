@@ -67,6 +67,7 @@ class ConversationService:
         except (FileNotFoundError, ValueError) as exc:
             raise SessionNotFoundError("会话不存在。") from exc
 
+        session_id = session.id
         normalized_question = question.strip()
         if not normalized_question:
             raise ValueError("问题不能为空。")
@@ -122,20 +123,21 @@ class ConversationService:
             )
 
     async def cancel_turn(self, turn_id: str) -> TurnStatus:
-        async with self._lock:
-            turn = self._require_turn(turn_id)
-            if turn.status == TurnStatus.AWAITING_REVIEW:
-                await asyncio.to_thread(
-                    self._application.discard_pending_turn, turn.session_id
-                )
-                turn.status = TurnStatus.CANCELLED
-                turn.pending_review = None
-                self._release_session(turn)
-                return turn.status
-            if turn.status in {TurnStatus.RUNNING, TurnStatus.CANCELLING}:
-                turn.request_stop("user_cancelled")
-                return turn.status
-            raise TurnStateError("该对话已经结束，无法取消。")
+        turn = self._require_turn(turn_id)
+        # Only a paused graph needs serialized checkpoint cleanup. Live stops must
+        # close the decision gate before yielding to a late approval on this loop.
+        if turn.status == TurnStatus.AWAITING_REVIEW:
+            async with self._lock:
+                if turn.status == TurnStatus.AWAITING_REVIEW:
+                    await asyncio.to_thread(self._application.discard_pending_turn, turn.session_id)
+                    turn.status = TurnStatus.CANCELLED
+                    turn.pending_review = None
+                    self._release_session(turn)
+                    return turn.status
+        if turn.status in {TurnStatus.RUNNING, TurnStatus.CANCELLING}:
+            turn.request_stop("user_cancelled")
+            return turn.status
+        raise TurnStateError("该对话已经结束，无法取消。")
 
     async def get_session_turn(self, session_id: str) -> TurnSnapshot | None:
         try:
@@ -144,7 +146,7 @@ class ConversationService:
             raise SessionNotFoundError("会话不存在。") from exc
         async with self._lock:
             await self._recover_session_review(session)
-            turn_id = self._active_sessions.get(session_id)
+            turn_id = self._active_sessions.get(session.id)
             if turn_id is None:
                 return None
             return self._snapshot(self._require_turn(turn_id))
@@ -202,12 +204,9 @@ class ConversationService:
             yield item
 
     async def disconnect(self, turn_id: str) -> None:
-        try:
-            snapshot = await self.get_turn(turn_id)
-            if snapshot.status in {TurnStatus.RUNNING, TurnStatus.CANCELLING}:
-                await self.cancel_turn(turn_id)
-        except (TurnNotFoundError, TurnStateError):
-            return
+        turn = self._turns.get(turn_id)
+        if turn is not None:
+            turn.request_stop("user_cancelled")
 
     def begin_shutdown(self) -> None:
         """Signal active turns before waiting for streams. Called on the owning loop."""

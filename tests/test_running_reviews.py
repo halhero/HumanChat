@@ -25,7 +25,7 @@ from human_chat.conversation.service import ConversationService
 async def _running_service():
     discarded = []
     service = ConversationService(SimpleNamespace(
-        get_session=lambda key: SimpleNamespace(id=key), recover_session_review=lambda session: None,
+        get_session=lambda key: SimpleNamespace(id=key.strip()), recover_session_review=lambda session: None,
         discard_pending_turn=discarded.append,
     ))
     finish = Event()
@@ -159,6 +159,35 @@ def test_stop_closes_waiters_before_running_work_releases_session(cause):
             else:
                 assert remaining[-1].type == "turn.cancelled"
             assert await service.get_session_turn("one") is None
+    asyncio.run(scenario())
+
+
+def test_session_alias_cannot_open_a_second_running_turn():
+    async def scenario():
+        async with _running_service() as (service, _, _finish):
+            turn, _events = await _open(service, " one ")
+            assert (await service.get_session_turn("one")).id == turn.id
+            with pytest.raises(SessionBusyError):
+                await service.start_turn("one", "duplicate")
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("stop", ["cancel_turn", "disconnect"])
+def test_stop_precedes_late_approval_while_another_session_recovers(stop):
+    async def scenario():
+        async with _running_service() as (service, _, _finish):
+            turn, events = await _open(service, "one")
+            waiting = asyncio.create_task(asyncio.to_thread(
+                turn.interactions.request_approval, ApprovalRequest("a", "A", ())))
+            item, = (await _snapshot(events))["items"]
+            async with service._lock:
+                stopping = asyncio.create_task(getattr(service, stop)(turn.id))
+                await asyncio.sleep(0)
+                with pytest.raises(ReviewNotPending):
+                    service.submit_review(turn.id, item["item_id"], {"decision": "approve"})
+            await stopping
+            with pytest.raises(GraphDrained):
+                await waiting
     asyncio.run(scenario())
 
 

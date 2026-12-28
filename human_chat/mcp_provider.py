@@ -22,6 +22,10 @@ from typing import Annotated, Any
 
 import anyio
 import httpx
+from jsonschema import SchemaError, ValidationError, validate
+from pydantic import ValidationError as ResponseValidationError
+from referencing import Registry
+from referencing.exceptions import Unresolvable
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import InjectedToolArg
 
@@ -91,8 +95,17 @@ def _transport_failure(error):
     if isinstance(error, RuntimeError) and str(error).startswith("Unsupported protocol version from the server:"):
         return "MCP 初始化失败，服务协议版本不受支持，未发出业务请求。"
     if isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout, ConnectionRefusedError)):
-        return "MCP 连接失败，未发出业务请求。"
-    if isinstance(error, (McpOperationTimeout, httpx.TimeoutException, TimeoutError)):
+        # A new SDK session may fetch tools/list after tools/call has succeeded.
+        reason = "MCP 连接失败"
+    elif isinstance(error, ResponseValidationError):
+        reason = "MCP 返回数据格式无效"
+    elif isinstance(error, RuntimeError) and (
+        str(error).startswith(("Invalid structured content returned by tool ", "Invalid schema for tool ",
+                               "AudioContent conversion to LangChain content blocks"))
+        or str(error).endswith("has an output schema but did not return structured content")
+    ):
+        reason = "MCP 返回内容无法校验或转换"
+    elif isinstance(error, (McpOperationTimeout, httpx.TimeoutException, TimeoutError)):
         reason = "等待 MCP 响应超时"
     elif isinstance(error, McpError):
         reason = f"MCP 服务报告错误：{error.error.message}"
@@ -414,6 +427,19 @@ class McpToolProvider:
             runtime: Annotated[object | None, InjectedToolArg()] = None,
             **arguments,
         ):
+            # Unlike Pydantic tools, StructuredTool forwards dict-schema arguments
+            # unchanged. Resolve only local schema references, never fetch remote URLs.
+            if isinstance(tool.args_schema, dict):
+                try:
+                    validate(arguments, tool.args_schema, registry=Registry())
+                except (ValidationError, SchemaError, Unresolvable) as exc:
+                    if runtime is None:
+                        raise
+                    field = exc.json_path if isinstance(exc, ValidationError) else "schema"
+                    return ToolMessage(
+                        content=f"MCP 参数不符合工具定义（{field}），未执行。", status="error",
+                        name=registered_name, tool_call_id=runtime.tool_call_id,
+                    ), None
             try:
                 call = coroutine(runtime=runtime, **arguments)
                 if local:
@@ -422,7 +448,8 @@ class McpToolProvider:
                 else:
                     result = self._bridge.run(call, timeout=timeout,
                                               operation=f"MCP 工具 '{server_name}:{original_name}' 调用")
-            except (ExceptionGroup, McpError, SandboxError, RuntimeError, httpx.HTTPError, OSError, EOFError,
+            except (ExceptionGroup, McpError, SandboxError, RuntimeError, ResponseValidationError,
+                    httpx.HTTPError, OSError, EOFError,
                     anyio.EndOfStream, anyio.BrokenResourceError, anyio.ClosedResourceError) as exc:
                 if runtime is None:  # Direct invocation outside ToolNode has no call ID.
                     raise
