@@ -3,8 +3,14 @@
 import asyncio
 import json
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
+
+import httpx
+import langchain_mcp_adapters.sessions as sessions
+import pytest
 
 from langchain_mcp_adapters.tools import convert_mcp_tool_to_langchain_tool
 from mcp.types import CallToolResult, TextContent, Tool
@@ -13,24 +19,11 @@ from human_chat.config import Settings
 from human_chat.mcp_config import McpServerConfig
 from human_chat.mcp_provider import McpAsyncBridge, McpToolProvider
 from human_chat.tool_registry import ToolRegistry
+from human_chat.tool_resources import open_tool_registry
 from tests.test_execution_calls import _call, _run
 
 
-def test_http_results_reach_model_once_and_denial_sends_no_call(tmp_path, monkeypatch):
-    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
-    ticket = {"ticket_id": "T-42", "open": True}
-    sample = '{"open":true, "ticket_id":"T-42"}'
-    cases = {
-        "text": (["hello"], None),
-        "structured": ([], ticket),
-        "duplicate": (["created", sample], ticket),
-        "partial": (["created", '{"open":true}'], ticket),
-        "empty": ([], {}),
-        "error": (["insufficient balance"], None),
-    }
-    received = []
-    incompatible = threading.Event()
-
+def _handler(cases, received, incompatible, delay=None):
     class Server(BaseHTTPRequestHandler):
         def do_POST(self):
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -50,6 +43,9 @@ def test_http_results_reach_model_once_and_denial_sends_no_call(tmp_path, monkey
                 assert method == "tools/call"
                 key = request["params"]["arguments"]["case"]
                 received.append((request["params"]["name"], key))
+                if key == "slow":
+                    delay()
+                    return
                 texts, data = cases[key]
                 result = {"content": [{"type": "text", "text": text} for text in texts], "isError": key == "error"}
                 if data is not None:
@@ -61,6 +57,25 @@ def test_http_results_reach_model_once_and_denial_sends_no_call(tmp_path, monkey
             self.end_headers()
             self.wfile.write(body)
 
+    return Server
+
+
+def test_http_results_reach_model_once_and_denial_sends_no_call(tmp_path, monkeypatch):
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    ticket = {"ticket_id": "T-42", "open": True}
+    sample = '{"open":true, "ticket_id":"T-42"}'
+    cases = {
+        "text": (["hello"], None),
+        "structured": ([], ticket),
+        "duplicate": (["created", sample], ticket),
+        "partial": (["created", '{"open":true}'], ticket),
+        "empty": ([], {}),
+        "error": (["insufficient balance"], None),
+    }
+    received = []
+    incompatible = threading.Event()
+
+    Server = _handler(cases, received, incompatible)
     bridge = McpAsyncBridge()
     try:
         with ThreadingHTTPServer(("127.0.0.1", 0), Server) as http:
@@ -135,3 +150,83 @@ def test_lost_creation_reply_does_not_retry_or_stop_sibling(tmp_path):
         assert replies["other"].status == "success" and replies["other"].content[0]["text"] == "ok"
     finally:
         bridge.close()
+
+
+@pytest.mark.parametrize("close_during_cleanup", [False, True])
+def test_remote_timeout_releases_client_after_reply(tmp_path, monkeypatch, close_during_cleanup):
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    received = []
+    delayed, finish_server = threading.Event(), threading.Event()
+    cancelling, release, closed = threading.Event(), threading.Event(), threading.Event()
+    published = threading.Event()
+
+    def block_response():
+        delayed.set()
+        finish_server.wait(12)
+
+    class Client(httpx.AsyncClient):
+        slow = False
+
+        async def send(self, request, **kwargs):
+            if request.method == "POST":
+                self.slow = b'"slow"' in request.content
+            return await super().send(request, **kwargs)
+
+        async def __aexit__(self, *exc):
+            if self.slow:
+                assert asyncio.current_task().cancelling()
+                cancelling.set()
+                while not release.is_set():
+                    await asyncio.sleep(0.01)
+            await super().__aexit__(*exc)
+            if self.slow and self.is_closed:
+                closed.set()
+
+    clear = ToolRegistry.clear_pending_source
+
+    def ready(registry, name):
+        clear(registry, name)
+        published.set()
+
+    monkeypatch.setattr(sessions, "create_mcp_http_client", Client)
+    monkeypatch.setattr(ToolRegistry, "clear_pending_source", ready)
+    server = _handler({"fast": (["ok"], None)}, received, threading.Event(), block_response)
+    with ThreadingHTTPServer(("127.0.0.1", 0), server) as http:
+        owner = ExitStack()
+        caller = ThreadPoolExecutor(max_workers=1)
+        thread = threading.Thread(target=http.serve_forever, daemon=True)
+        thread.start()
+        shutdown = None
+        try:
+            path = tmp_path / "servers.json"
+            path.write_text(json.dumps({"servers": {"docs": {"tool_timeout_seconds": 1,
+                "connection": {"transport": "streamable_http", "url": f"http://127.0.0.1:{http.server_port}/mcp"}}}}))
+            settings = Settings(mcp_enabled=True, mcp_config_path=path)
+            registry = owner.enter_context(open_tool_registry(settings))
+            assert published.wait(5)
+            calls = [_call(case, "docs_ticket", case=case) for case in ("slow", "fast")]
+            result = caller.submit(_run, registry, tmp_path, calls, lambda _: "approve")
+            replies, _ = result.result(timeout=6)
+            assert delayed.is_set() and cancelling.wait(3) and not closed.is_set()
+            assert replies["fast"].status == "success"
+            assert replies["slow"].status == "error"
+            assert all(word in replies["slow"].content for word in ("超时", "结果未知", "先核实"))
+            if close_during_cleanup:
+                shutdown = threading.Thread(target=owner.close)
+                shutdown.start()
+                shutdown.join(0.2)
+                assert shutdown.is_alive(), "registry closed before client cleanup"
+            release.set()
+            assert closed.wait(3)
+            assert sorted(received) == [("ticket", "fast"), ("ticket", "slow")]
+        finally:
+            release.set()
+            finish_server.set()
+            caller.shutdown()
+            if shutdown:
+                shutdown.join(5)
+                assert not shutdown.is_alive()
+            else:
+                owner.close()
+            http.shutdown()
+            thread.join()

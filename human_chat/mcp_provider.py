@@ -223,7 +223,10 @@ class McpAsyncBridge:
             # 默认执行器，可以避免进程退出时遗留连接、线程或 ResourceWarning。
             pending = asyncio.all_tasks(self._loop)
             for task in pending:
-                task.cancel()
+                # A timed-out request may already be awaiting its client's __aexit__.
+                # Cancelling it twice interrupts that cleanup instead of joining it.
+                if not task.cancelling():
+                    task.cancel()
             if pending:
                 self._loop.run_until_complete(
                     asyncio.gather(*pending, return_exceptions=True)
