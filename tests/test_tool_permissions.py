@@ -35,6 +35,7 @@ def test_file_and_command_share_target_but_not_defaults(workspace, tmp_path):
         assert base.rule_for(tmp_path / "outside").access == "read"
         assert not permission_delta(base, [_ask(target, "read")]).filesystem
         request = permission_delta(base, [_ask(target)])
+        assert request.apply_to(base).allow_win32k is shell
         if shell:
             assert not request.filesystem
             assert base.rule_for(target).access == "read_write"

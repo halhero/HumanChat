@@ -52,6 +52,7 @@ class PermissionPolicy:
     allow_public_egress: bool = False
     public_egress: bool = False
     enumerate_only: tuple[Path, ...] = ()
+    allow_win32k: bool = False
 
     def __post_init__(self):
         # BaseContainer allows a more specific child grant beneath a denied
@@ -132,6 +133,7 @@ def builtin_policy(settings: Settings, work_dir: Path, *, shell: bool, temp_dir:
         default_access="read",
         private_roots=((work_dir.parent, (work_dir,)), (home.parent, (home, home.parent / "Public"))),
         allow_public_egress=shell,
+        allow_win32k=shell,
     )
     return policy.with_temp(temp_dir) if temp_dir is not None else policy
 
@@ -204,6 +206,7 @@ def stdio_policy(settings: Settings, program: Path, temp: Path, *, npm: Path | N
         denied=(*_protected_paths(settings), Path(os.environ["LOCALAPPDATA"]) / "HumanChat/workspaces"),
         private_roots=((home.parent, (home,)), (mcp_run_root(), (temp,))),
         enumerate_only=enumerate_only,
+        allow_win32k=True,
     )
     for path in dependencies:
         policy.rule_for(path)

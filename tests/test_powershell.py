@@ -42,6 +42,8 @@ def test_select_and_execute_using_the_same_interpreter(tmp_path, monkeypatch, av
 
     def run(argv, policy, work_dir, *, shell):
         assert shell and "-NoProfile" in argv
+        config = sandbox._builtin_config(argv, policy, work_dir, work_dir / "temp", shell)
+        assert config["ui"]["disable"] is False
         full = base64.b64decode(argv[-1]).decode("utf-16-le")
         command = full.split("\n", 1)[1]
         if command == "$PSVersionTable.PSVersion.ToString()":
@@ -73,7 +75,7 @@ def test_select_and_execute_using_the_same_interpreter(tmp_path, monkeypatch, av
         reviews.append(request)
         return "reject" if request.tool_call_id == "e" else "approve"
 
-    replies, _ = _run(registry, tmp_path, calls, decide)
+    replies, _ = _run(registry, tmp_path / "work", calls, decide)
     assert sorted(r.tool_call_id for r in reviews) == ["b", "c", "d", "e"]
     assert ("命令", script) in next(r.details for r in reviews if r.tool_call_id == "b")
     assert sorted(launched) == sorted((str(chosen.executable), cmd, net)

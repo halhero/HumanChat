@@ -380,11 +380,13 @@ def test_network_preset_and_real_host_loopback_isolation(tmp_path, folders, host
     granted = permissions.permission_delta(shell, [], "test").apply_to(shell)
     mcp = _policy(Settings())
     probe = LOOPBACK_PROBE + "import sys; print(loopback(sys.argv[1]))"
-    for base, mode in [(files, "deny"), (shell, "deny"), (granted, "allow"), (shell, "deny"), (mcp, "allow")]:
+    for base, mode, disabled in [(files, "deny", True), (shell, "deny", False), (granted, "allow", False),
+                                 (shell, "deny", False), (mcp, "allow", False)]:
         config = mxc_config(["example"], base, work, {})
         assert config["network"] == {"egress": {"default": mode},
                                      "ingress": {"default": "deny", "hostLoopback": "deny"}}
-        assert config["ui"]["disable"] is True
+        assert config["ui"] == {"disable": disabled, "clipboard": "none", "injection": False}
+        assert config["processContainer"]["ui"] == {"isolation": "container", "desktopSystemControl": False}
         code, = _run_probe(tmp_path, base, probe, host_port).stdout.splitlines()
         assert code.decode() in BLOCKED
         if base is granted:

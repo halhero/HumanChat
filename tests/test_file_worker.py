@@ -11,6 +11,7 @@ from threading import Event
 
 import pytest
 
+import human_chat.sandbox as sandbox
 from human_chat.agent.ask_user import ask_user
 from human_chat.config import Settings
 from human_chat.local_tool_discovery import bind_builtin_tools, file_tools
@@ -21,9 +22,18 @@ from tests.test_execution_calls import _call, _run
 
 
 @pytest.fixture
-def executor():
+def executor(monkeypatch):
     if sys.platform != "win32" or not shutil.which("wxc-exec.exe"):
         pytest.skip("requires Windows MXC on PATH")
+    encode = sandbox._builtin_config
+
+    def check_config(command, policy, work_dir, temp, shell):
+        config = encode(command, policy, work_dir, temp, shell)
+        assert config["ui"]["disable"] is (not shell)
+        assert config["process"]["timeout"] == 120000
+        return config
+
+    monkeypatch.setattr(sandbox, "_builtin_config", check_config)
     return SandboxExecutor()
 
 

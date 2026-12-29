@@ -92,6 +92,8 @@ def test_stdio_discovery_retry_and_approved_calls_use_separate_connections(tmp_p
     async def connect(command, args, env, errlog, cwd):
         assert Path(command).name == "wxc-exec.exe" and "TOKEN" not in env
         document = json.loads(Path(args[0]).read_text(encoding="utf-8"))
+        assert document["ui"] == {"disable": False, "clipboard": "none", "injection": False}
+        assert document["processContainer"]["ui"]["isolation"] == "container"
         process = document["process"]
         assert "timeout" not in process and not process["inheritDefaultEnv"]
         assert document["network"] == {"egress": {"default": "allow"},
@@ -205,6 +207,7 @@ def test_only_npx_shim_selects_its_node_cli_without_shell(tmp_path, monkeypatch)
 def test_stdio_uses_configured_python_not_humanchat_prefix(tmp_path, monkeypatch):
     import _winapi
 
+    from human_chat.sandbox import mxc_config
     from human_chat.tool_permissions import PermissionDenied, mcp_run_root, stdio_policy
 
     base = tmp_path / "other Python"
@@ -219,9 +222,14 @@ def test_stdio_uses_configured_python_not_humanchat_prefix(tmp_path, monkeypatch
     (env / "Scripts/python.exe").touch()
     (env / "Lib").mkdir()
     (env / "pyvenv.cfg").write_text(f"home = {base}\n", encoding="utf-8")
+    (mcp_run_root() / "probe/tmp").mkdir(parents=True)
     monkeypatch.setattr("human_chat.tool_permissions._known_folder", lambda _: None)
     for program in (base / "python.exe", env / "Scripts/python.exe"):
         policy = stdio_policy(Settings(), program, mcp_run_root() / "probe/tmp")
+        container = mxc_config([str(program)], policy, tmp_path, {})["processContainer"]
+        assert container["ui"]["isolation"] == "container"
+        if program.is_relative_to(env):
+            assert container["filesystem"]["enumeratePaths"] == [str(base)]
         for path in (base / "python.exe", base / "python313.dll", base / "Lib", base / "DLLs"):
             assert policy.rule_for(path).access == "read"
         assert policy.rule_for(base / "unrelated").access == "none"

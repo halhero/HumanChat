@@ -86,10 +86,11 @@ def mxc_config(command, policy: PermissionPolicy, cwd: Path, env: dict[str, str]
         "filesystem": _filesystem(policy),
         "network": {"egress": {"default": "allow" if policy.public_egress else "deny"},
                     "ingress": {"default": "deny", "hostLoopback": "deny"}},
-        "ui": {"disable": True},
+        "ui": {"disable": not policy.allow_win32k, "clipboard": "none", "injection": False},
+        "processContainer": {"ui": {"isolation": "container", "desktopSystemControl": False}},
     }
     if policy.enumerate_only:
-        config["processContainer"] = {"filesystem": {"enumeratePaths": list(map(str, policy.enumerate_only))}}
+        config["processContainer"]["filesystem"] = {"enumeratePaths": list(map(str, policy.enumerate_only))}
     return config
 
 
