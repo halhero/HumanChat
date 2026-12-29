@@ -2,6 +2,7 @@
 
 import ctypes
 import os
+import shutil
 import stat
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -216,6 +217,11 @@ def stdio_policy(settings: Settings, program: Path, temp: Path, *, npm: Path | N
         dependencies.extend(libraries)
     if npm is not None:
         dependencies.append(npm)
+        # npm's Windows shims look up node.exe again. Never let a service's
+        # PATH (or an implicit current-directory lookup) grant directory listing.
+        default_npx = shutil.which("npx.cmd", mode=os.F_OK)
+        if default_npx and Path(default_npx).resolve().parent.samefile(program.parent):
+            enumerate_only = (program.parent,)
     rules.extend(PathRule(path, "read", "read") for path in dependencies)
     policy = PermissionPolicy(
         rules=tuple(rules), default_access="none", public_egress=True,

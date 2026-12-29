@@ -172,6 +172,26 @@ def test_only_npx_shim_selects_its_node_cli_without_shell(tmp_path, monkeypatch)
         fs = config["filesystem"]
         assert str(npm) in fs["readonlyPaths"] and str(runtime) not in fs["readonlyPaths"]
         assert str(tmp_path) not in fs["readonlyPaths"] and str(mcp_run_root()) in fs["deniedPaths"]
+        assert "filesystem" not in config["processContainer"]
+
+    # Only the backend's own npx installation can gain directory listing.
+    with monkeypatch.context() as patch:
+        (tmp_path / "npx.cmd").touch()
+        with sandboxed_connection(Settings(), connection) as launch:
+            config = json.loads(Path(launch["args"][0]).read_text(encoding="utf-8"))
+            assert "filesystem" not in config["processContainer"]
+        # A version manager can put a junction to this installation on PATH.
+        default = tmp_path / "active-node"
+        _winapi.CreateJunction(str(runtime), str(default))
+        patch.setenv("PATH", os.pathsep.join([str(default), str(tmp_path)]))
+        with sandboxed_connection(Settings(), connection) as launch:
+            config = json.loads(Path(launch["args"][0]).read_text(encoding="utf-8"))
+            assert config["processContainer"]["filesystem"]["enumeratePaths"] == [str(runtime)]
+            assert config["filesystem"]["readonlyPaths"] == fs["readonlyPaths"]
+            assert config["filesystem"]["readwritePaths"] == [str(Path(launch["args"][0]).parent / "tmp")]
+        with sandboxed_connection(Settings(), {**connection, "command": "node.exe"}) as launch:
+            config = json.loads(Path(launch["args"][0]).read_text(encoding="utf-8"))
+            assert "filesystem" not in config["processContainer"]
     for name in ("other.cmd", "missing-npx"):
         with pytest.raises(SandboxError):
             with sandboxed_connection(Settings(), {**connection, "command": name}):

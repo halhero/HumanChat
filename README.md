@@ -427,6 +427,22 @@ not grant access. A working host command is not proof that the restricted
 process can start. For example, Node resolving the script's real path may
 require inaccessible parent directories. A server that supports it can
 explicitly pass `--preserve-symlinks-main` to Node before its entry script.
+
+On Windows, npm package shims locate `node.exe` again. Only the standard
+`npx.cmd` selected by the backend's own PATH gets permission to list its
+installation directory. This does not grant directory-wide file reads or
+writes. A service-specific PATH pointing elsewhere cannot opt into this
+permission. Direct Node scripts do not receive it either.
+
+If Node reports `EPERM` resolving a parent of the npm entry point or its
+modules, a compatible service can explicitly add the following to its
+`connection` object. This changes how Node resolves symbolic links for that
+service and its children; HumanChat does not set these options globally.
+
+```json
+"env": { "NODE_OPTIONS": "--preserve-symlinks-main --preserve-symlinks" }
+```
+
 For a Conda Python installation (including a virtual environment based on
 it), the launcher grants read access to the installed `libssl-3-x64.dll`,
 `libcrypto-3-x64.dll` and `ffi.dll` under that interpreter's `Library/bin`.
