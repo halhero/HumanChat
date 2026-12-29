@@ -1,4 +1,4 @@
-"""Real MXC file tools: only the approval/model inputs and disposable data are synthetic."""
+"""Real MXC file tools and controlled transport failures with disposable data."""
 
 import json
 import re
@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from subprocess import CompletedProcess
 from threading import Event
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -116,6 +117,43 @@ def test_missing_result_is_not_an_empty_read(monkeypatch):
     monkeypatch.setattr(executor, "run", lambda *a, **kw: CompletedProcess([], 1, b"", b""))
     with pytest.raises(SandboxError, match="无法确认读取"):
         executor.execute("read", {"path": "file"}, None, None)
+
+
+@pytest.mark.parametrize(("name", "args"), [
+    ("read", {}), ("write", {"content": "replacement"}), ("edit", {"old_text": "old", "new_text": "new"}),
+])
+def test_timeout_after_launch_is_one_error_without_replay(executor, tmp_path, monkeypatch, name, args):
+    work = tmp_path / "work"
+    work.mkdir()
+    target = work / "target"
+    target.write_bytes(b"old")
+    process = MagicMock(returncode=0xFFFFFFFF, args=["wxc-exec.exe"])
+
+    def interrupt(payload):
+        request = json.loads(payload)
+        assert request["tool_name"] == name and "timeout" not in request["arguments"]
+        if name == "write":
+            target.write_bytes(b"partial")
+        return b"", b'{"error":{"message":"script timed out after 120000ms"}}'
+
+    process.communicate.side_effect = interrupt
+    launch = MagicMock(return_value=process)
+    monkeypatch.setattr(sandbox.subprocess, "Popen", launch)
+
+    def approve(request):
+        launch.assert_not_called()
+        return "approve"
+
+    call = _call("original", name, path="target", purpose="check", **args)
+    replies, _ = _run(_files(executor), work, [call], approve)
+    launch.assert_called_once()
+    process.communicate.assert_called_once()
+    result = replies["original"]
+    assert result.status == "error" and "超时（120 秒）" in result.content
+    if name != "read":
+        assert "无法确认" in result.content and "检查文件内容" in result.content
+    assert target.read_bytes() == (b"partial" if name == "write" else b"old")
+    assert not list(work.glob(".tool-*"))
 
 
 def test_write_uses_only_approved_operation_and_body(executor, tmp_path, monkeypatch):
