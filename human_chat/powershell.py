@@ -86,7 +86,15 @@ class PowerShell:
 
     def argv(self, command: str) -> list[str]:
         prefix = ("$env:TEMP=$env:TMPDIR; $env:TMP=$env:TMPDIR; "
-                  "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)\n")
+                  "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); ")
+        if self.version.startswith("5.1"):
+            # Windows PowerShell can fall back to C:\ when the parent is private.
+            # A process-local drive uses the granted directory, not its parent.
+            prefix += ("$ProgressPreference='SilentlyContinue'; "
+                       "New-PSDrive -Name HCWork -PSProvider FileSystem -Root ([Environment]::CurrentDirectory) "
+                       "-ErrorAction Stop | Out-Null; Set-Location -LiteralPath 'HCWork:\\' -ErrorAction Stop; ")
+        prefix += ("if ((Get-Location).ProviderPath.TrimEnd('\\') -ne [Environment]::CurrentDirectory.TrimEnd('\\')) "
+                   "{ throw 'PowerShell workspace mismatch' }\n")
         encoded = base64.b64encode((prefix + command).encode("utf-16-le")).decode("ascii")
         return [str(self.executable), "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
 

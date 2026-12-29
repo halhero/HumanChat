@@ -42,9 +42,12 @@ def file_tools() -> list[StructuredTool]:
 
 
 def shell_tool(interpreter: PowerShell) -> StructuredTool:
+    description = f"使用 PowerShell {interpreter.version} 在本次会话工作目录执行命令，按完整命令判断审批。"
+    if interpreter.version.startswith("5.1"):
+        description += "当前目录映射为 HCWork:，向原生程序传递物理路径请使用 (Get-Location).ProviderPath。"
     return StructuredTool(
         name="shell",
-        description=f"使用 PowerShell {interpreter.version} 在本次会话工作目录执行命令，按完整命令判断审批。",
+        description=description,
         args_schema={"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]},
         metadata={"supports_permission_request": True},
     )

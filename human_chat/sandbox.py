@@ -155,7 +155,7 @@ class SandboxExecutor:
                         logger.warning("PowerShell probe failed for %s: %s", candidate.executable, exc)
                         continue
                     version = result.stdout.decode("utf-8-sig", errors="replace").strip()
-                    if result.returncode == 0 and version.startswith(candidate.version + "."):
+                    if result.returncode == 0 and not result.stderr.strip() and version.startswith(candidate.version + "."):
                         self.powershell = PowerShell(candidate.executable, version)
                         break
                     logger.warning("PowerShell unavailable in MXC: %s (exit %s)",

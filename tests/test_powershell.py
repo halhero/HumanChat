@@ -1,6 +1,9 @@
-"""Approval syntax is real. Process selection tests supply controlled responses explicitly."""
+"""Approval syntax, controlled selection and real MXC execution through both agents."""
 
+import asyncio
 import base64
+import shutil
+import sys
 from pathlib import Path
 from subprocess import CompletedProcess
 
@@ -31,6 +34,80 @@ def test_waiver_requires_whole_static_filesystem_operation(tmp_path):
                     READ + " -LiteralPath 'other'", READ + "\nGet-Date", READ + " | Out-File -FilePath 'x'",
                     READ + " -Wait", PIPE + " | Write-Output", PIPE.replace("-File ", "")):
         assert not read_only_command(command, tmp_path), command
+
+
+@pytest.mark.skipif(sys.platform != "win32" or not shutil.which("wxc-exec.exe"), reason="requires Windows MXC")
+@pytest.mark.parametrize(("mode", "fallback"), [("react", False), ("plan_execute", False), ("react", True)])
+def test_shell_through_application_keeps_review_and_run_identical(
+    tmp_path, monkeypatch, mode, fallback, isolate_session_workspaces,
+):
+    from langchain_core.messages import AIMessage, ToolMessage
+
+    import human_chat.session_workspace as workspace
+    import human_chat.tool_permissions as permissions
+    from human_chat.application import open_human_chat_application
+    from human_chat.character import Character
+    from human_chat.conversation import ConversationService
+    from tests.application_settings import isolated_settings
+    from tests.model_fakes import FakeChatModel
+
+    if fallback:
+        windows_ps = next((p for p in sandbox.candidates() if p.version == "5.1"), None)
+        if windows_ps is None:
+            pytest.skip("requires Windows PowerShell 5.1")
+        missing = PowerShell(tmp_path / "missing.exe", "7")
+        monkeypatch.setattr(sandbox, "candidates", lambda: iter([missing, windows_ps]))
+
+    # MXC puts the Temp PSDrive under the real Windows profile. Isolate the
+    # session directory itself instead of moving the OS profile for this test.
+    protected = permissions._protected_paths
+    real_sessions = Path(isolate_session_workspaces) / "HumanChat/workspaces"
+    monkeypatch.setattr(permissions, "_protected_paths", lambda settings: (*protected(settings), real_sessions))
+    monkeypatch.setattr(workspace, "workspace_path", lambda key: tmp_path / "sessions-work" / key)
+    monkeypatch.setenv("LOCALAPPDATA", isolate_session_workspaces)
+    plan = mode == "plan_execute"
+    command = ("$PSVersionTable.PSVersion.ToString()\n(Get-Location).ProviderPath\n"
+               "Add-Content -LiteralPath './中文 文件.txt' -Value \"甲 '乙'\" -Encoding UTF8\n"
+               "Get-Content -LiteralPath './中文 文件.txt' -Encoding UTF8")
+    call = AIMessage(content="", tool_calls=[_call("cmd", "shell", command=command)])
+    done = AIMessage(content="", tool_calls=[_call("done", "StepResultSubmission", status="completed", result="ok")])
+    model = FakeChatModel(
+        [call, *([done] if plan else []), AIMessage(content="done")],
+        [{"outcome": "resolved", "resolved_request": "check", "execution_mode": mode},
+         *([{"steps": [{"instruction": "check", "success_criteria": "done", "review_after": False}]}]
+           if plan else [])],
+    )
+    monkeypatch.setattr("human_chat.agent.graph.create_chat_model", lambda _: model)
+
+    async def run():
+        character = Character(id="fixture", name="fixture", system_prompt="test", reply_language="zh")
+        with open_human_chat_application(isolated_settings(tmp_path), character=character) as app:
+            service = ConversationService(app)
+            session = app.create_session()
+            work = workspace.workspace_path(session.id)
+            target = work / "中文 文件.txt"
+            try:
+                stream = await service.start_turn(session.id, "check")
+                async with asyncio.timeout(30):
+                    async for event in service.iter_events(stream):
+                        if event.type == "review.updated" and event.data["items"]:
+                            item, = event.data["items"]
+                            details = {row["label"]: row["value"] for row in item["details"]}
+                            assert details["命令"] == command and details["工作目录"] == str(work)
+                            assert not target.exists()
+                            service.submit_review(stream.turn_id, item["item_id"], {"decision": "approve"})
+            finally:
+                await service.shutdown()
+            assert event.type == "turn.completed" and "shell" in model.visible_tools[0]
+            result, = [m for m in model.calls[1] if isinstance(m, ToolMessage)]
+            assert result.tool_call_id == "cmd" and result.status == "success", result.content
+            version, cwd, text = result.content.splitlines()
+            assert version.startswith(("7.", "5.1.")) and Path(cwd) == work
+            if fallback:
+                assert version.startswith("5.1.")
+            assert text == "甲 '乙'" and target.read_text(encoding="utf-8-sig").splitlines() == [text]
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize(("available", "expected"), [(["7", "5.1"], "7"), (["5.1"], "5.1"), ([], None)])
