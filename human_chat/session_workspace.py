@@ -12,11 +12,15 @@ class WorkspaceError(Exception):
     """The session's working directory cannot be used."""
 
 
-def workspace_path(session_id: str) -> Path:
+def workspace_root() -> Path:
     local = os.environ.get("LOCALAPPDATA")
     if not local or not Path(local).is_absolute():
         raise WorkspaceError("无法定位工作目录。请检查 Windows 本地应用数据目录 LOCALAPPDATA。")
-    return Path(local) / "HumanChat" / "workspaces" / session_id
+    return Path(local) / "HumanChat" / "workspaces"
+
+
+def workspace_path(session_id: str) -> Path:
+    return workspace_root() / session_id
 
 
 def require_workspace(session_id: str) -> Path:

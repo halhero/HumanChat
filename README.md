@@ -407,18 +407,35 @@ or IDE that launches HumanChat. From that same environment check
 HumanChat does not install it or fall back to host execution. Without it,
 local stdio discovery and restricted tools fail; text chat and address-based
 MCP do not require MXC. File calls return errors with the original call ID if
-MXC is missing. A failed probe omits shell, not the other built-ins.
+MXC is missing. A directory added to a test process's PATH does not configure
+the backend. The startup probe tries PowerShell 7 before Windows PowerShell
+5.1. If neither succeeds, only `shell` is omitted. On 5.1 the session directory
+is mounted as the process-local `HCWork:` drive; use
+`(Get-Location).ProviderPath` for the physical path when calling native programs.
+
+File workers keep Win32k disabled, including after a file grant. PowerShell
+(including probes) and local stdio MCP (including discovery and retries)
+can initialize Windows UI components and create windows inside the container.
+This does not grant access to host windows, clipboard, input injection or
+desktop controls. A one-call network or file grant cannot change this policy.
 
 The disabled filesystem example needs an installed Node/npm distribution
 including `npx.cmd` and `HUMANCHAT_MCP_FILESYSTEM_ROOT` set to an accessible
-absolute directory. Its argument does not grant access. Discovery can still
-fail when a runtime needs Windows UI calls blocked by the default policy.
-A working host command is not proof that the restricted process can start.
+absolute directory. HumanChat uses the adjacent `node.exe` and
+`node_modules/npm/bin/npx-cli.js`, not a general batch shell. Arguments do
+not grant access. A working host command is not proof that the restricted
+process can start. For example, Node resolving the script's real path may
+require inaccessible parent directories. A server that supports it can
+explicitly pass `--preserve-symlinks-main` to Node before its entry script.
+Python distributions with DLLs outside the approved runtime paths (such as
+Miniconda's `Library/bin`) can fail to import `_ssl` even with a working PATH.
 
-Enable only trusted local servers. Discovery itself starts the service before
-any tool approval. Its preset allows reading Desktop and Documents, writing
-Downloads, and public outbound connections. Rejecting a call prevents that
-business invocation, not the earlier discovery.
+Enable only trusted local servers. Discovery and its possible retry start
+the service before any tool approval. Its preset allows reading Desktop and
+Documents, writing Downloads, and public outbound connections. Each approved
+business call starts a fresh restricted service. Rejecting a call prevents
+that invocation, not the earlier discovery. Remote servers use their own
+transport and do not run under this local policy.
 
 Local tools are ready first. Enabled MCP servers publish into the same running registry
 as each finishes; a failed connection is retried once after ten seconds. Tool names are prefixed with the server

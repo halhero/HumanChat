@@ -44,7 +44,6 @@ def test_shell_through_application_keeps_review_and_run_identical(
     from langchain_core.messages import AIMessage, ToolMessage
 
     import human_chat.session_workspace as workspace
-    import human_chat.tool_permissions as permissions
     from human_chat.application import open_human_chat_application
     from human_chat.character import Character
     from human_chat.conversation import ConversationService
@@ -60,9 +59,6 @@ def test_shell_through_application_keeps_review_and_run_identical(
 
     # MXC puts the Temp PSDrive under the real Windows profile. Isolate the
     # session directory itself instead of moving the OS profile for this test.
-    protected = permissions._protected_paths
-    real_sessions = Path(isolate_session_workspaces) / "HumanChat/workspaces"
-    monkeypatch.setattr(permissions, "_protected_paths", lambda settings: (*protected(settings), real_sessions))
     monkeypatch.setattr(workspace, "workspace_path", lambda key: tmp_path / "sessions-work" / key)
     monkeypatch.setenv("LOCALAPPDATA", isolate_session_workspaces)
     plan = mode == "plan_execute"

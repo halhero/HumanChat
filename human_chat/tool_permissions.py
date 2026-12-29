@@ -9,6 +9,7 @@ from uuid import UUID
 
 from human_chat.config import PROJECT_ROOT, Settings
 from human_chat.memory.resources import memory_sidecar_path
+from human_chat.session_workspace import workspace_root
 
 
 _LEVELS = ("none", "read", "read_write")
@@ -127,9 +128,14 @@ def mcp_run_root() -> Path:
 
 def builtin_policy(settings: Settings, work_dir: Path, *, shell: bool, temp_dir: Path | None = None) -> PermissionPolicy:
     home = Path.home()
+    denied = (*_protected_paths(settings), mcp_run_root())
+    # Startup probes run outside the session tree and have no current session.
+    sessions = workspace_root()
+    if work_dir.parent != sessions:
+        denied += (sessions,)
     policy = PermissionPolicy(
         rules=(PathRule(work_dir, "read_write" if shell else "read"),),
-        denied=(*_protected_paths(settings), mcp_run_root()),
+        denied=denied,
         default_access="read",
         private_roots=((work_dir.parent, (work_dir,)), (home.parent, (home, home.parent / "Public"))),
         allow_public_egress=shell,
@@ -203,7 +209,7 @@ def stdio_policy(settings: Settings, program: Path, temp: Path, *, npm: Path | N
     rules.extend(PathRule(path, "read", "read") for path in dependencies)
     policy = PermissionPolicy(
         rules=tuple(rules), default_access="none", public_egress=True,
-        denied=(*_protected_paths(settings), Path(os.environ["LOCALAPPDATA"]) / "HumanChat/workspaces"),
+        denied=(*_protected_paths(settings), workspace_root()),
         private_roots=((home.parent, (home,)), (mcp_run_root(), (temp,))),
         enumerate_only=enumerate_only,
         allow_win32k=True,

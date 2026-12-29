@@ -19,6 +19,7 @@ from human_chat.mcp_config import McpServerConfig, resolve_mcp_connection
 from human_chat.mcp_provider import McpAsyncBridge, McpToolProvider
 from human_chat.mcp_stdio import sandboxed_connection
 from human_chat.sandbox import SandboxError, _filesystem, mxc_config
+from human_chat.session_workspace import workspace_path
 from human_chat.tool_registry import ToolRegistry
 from tests.test_execution_calls import _call, _run
 
@@ -298,6 +299,19 @@ for value in sys.argv[1:]:
         except PermissionError:
             print("read")
 """
+
+
+def test_probe_has_no_session_and_shell_only_has_its_own(tmp_path):
+    first, second = workspace_path("first"), workspace_path("second")
+    probe = tmp_path / "startup/probe"
+    for directory in (probe, first, second):
+        directory.mkdir(parents=True)
+    files = [first / "example", second / "example"]
+    for file in files:
+        file.write_bytes(b"original")
+    for work, expected in [(probe, [b"none", b"none"]), (first, [b"read_write", b"none"])]:
+        policy = permissions.builtin_policy(Settings(), work, shell=True)
+        assert _run_probe(tmp_path, policy, ACCESS, *files).stdout.splitlines() == expected
 
 
 def _policy(settings):
