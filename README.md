@@ -427,8 +427,10 @@ not grant access. A working host command is not proof that the restricted
 process can start. For example, Node resolving the script's real path may
 require inaccessible parent directories. A server that supports it can
 explicitly pass `--preserve-symlinks-main` to Node before its entry script.
-Python distributions with DLLs outside the approved runtime paths (such as
-Miniconda's `Library/bin`) can fail to import `_ssl` even with a working PATH.
+For a Conda Python installation (including a virtual environment based on
+it), the launcher grants read access to the installed `libssl-3-x64.dll`,
+`libcrypto-3-x64.dll` and `ffi.dll` under that interpreter's `Library/bin`.
+It does not grant access to the directory or unrelated DLLs.
 
 Enable only trusted local servers. Discovery and its possible retry start
 the service before any tool approval. Its preset allows reading Desktop and

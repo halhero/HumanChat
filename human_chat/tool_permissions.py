@@ -188,6 +188,12 @@ def _python_dependencies(program: Path) -> tuple[list[Path], tuple[Path, ...]]:
     dependencies.extend([base / "Lib", base / "DLLs"])
     for pattern in ("python3*.dll", "vcruntime*.dll", "zlib.dll"):
         dependencies.extend(path for path in base.glob(pattern) if path.is_file())
+    # Conda keeps the native imports of _ssl, _hashlib and _ctypes outside DLLs.
+    if (base / "conda-meta/history").is_file():
+        for name in ("libssl-3-x64.dll", "libcrypto-3-x64.dll", "ffi.dll"):
+            library = base / "Library/bin" / name
+            if library.is_file():
+                dependencies.append(library)
     return dependencies, enumerate_only
 
 

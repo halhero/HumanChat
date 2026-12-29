@@ -204,7 +204,8 @@ def test_only_npx_shim_selects_its_node_cli_without_shell(tmp_path, monkeypatch)
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows Python layout")
-def test_stdio_uses_configured_python_not_humanchat_prefix(tmp_path, monkeypatch):
+@pytest.mark.parametrize("conda", [False, True])
+def test_stdio_uses_configured_python_not_humanchat_prefix(tmp_path, monkeypatch, conda):
     import _winapi
 
     from human_chat.sandbox import mxc_config
@@ -218,6 +219,15 @@ def test_stdio_uses_configured_python_not_humanchat_prefix(tmp_path, monkeypatch
     (base / "python313.dll").touch()
     (base / "python3-other.dll").mkdir()
     (base / "python.exe").touch()
+    native = base / "Library/bin"
+    native.mkdir(parents=True)
+    libraries = [native / name for name in ("libssl-3-x64.dll", "libcrypto-3-x64.dll", "ffi.dll")]
+    for library in libraries:
+        library.touch()
+    (native / "other.dll").touch()
+    if conda:
+        (base / "conda-meta").mkdir()
+        (base / "conda-meta/history").touch()
     (env / "Scripts").mkdir(parents=True)
     (env / "Scripts/python.exe").touch()
     (env / "Lib").mkdir()
@@ -233,6 +243,9 @@ def test_stdio_uses_configured_python_not_humanchat_prefix(tmp_path, monkeypatch
         for path in (base / "python.exe", base / "python313.dll", base / "Lib", base / "DLLs"):
             assert policy.rule_for(path).access == "read"
         assert policy.rule_for(base / "unrelated").access == "none"
+        for library in libraries:
+            assert policy.rule_for(library).access == ("read" if conda else "none")
+        assert policy.rule_for(native).access == policy.rule_for(native / "other.dll").access == "none"
         assert policy.rule_for(base / "python3-other.dll/private").access == "none"
         assert policy.rule_for(env / "Lib").access == ("read" if program.is_relative_to(env) else "none")
 
