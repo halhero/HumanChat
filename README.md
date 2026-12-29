@@ -430,7 +430,9 @@ explicitly pass `--preserve-symlinks-main` to Node before its entry script.
 For a Conda Python installation (including a virtual environment based on
 it), the launcher grants read access to the installed `libssl-3-x64.dll`,
 `libcrypto-3-x64.dll` and `ffi.dll` under that interpreter's `Library/bin`.
-It does not grant access to the directory or unrelated DLLs.
+The Windows loader also needs to list that directory. Direct Conda launches
+allow listing only that directory for these imports; a venv launcher already
+lists its base tree. Neither grants read access to unrelated DLLs.
 
 Enable only trusted local servers. Discovery and its possible retry start
 the service before any tool approval. Its preset allows reading Desktop and

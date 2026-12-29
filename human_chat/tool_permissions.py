@@ -194,6 +194,10 @@ def _python_dependencies(program: Path) -> tuple[list[Path], tuple[Path, ...]]:
             library = base / "Library/bin" / name
             if library.is_file():
                 dependencies.append(library)
+                # Windows checks the search directory before loading a DLL.
+                # A venv already lists the base tree via its launcher rule.
+                if not enumerate_only:
+                    enumerate_only = (library.parent,)
     return dependencies, enumerate_only
 
 

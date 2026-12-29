@@ -240,6 +240,10 @@ def test_stdio_uses_configured_python_not_humanchat_prefix(tmp_path, monkeypatch
         assert container["ui"]["isolation"] == "container"
         if program.is_relative_to(env):
             assert container["filesystem"]["enumeratePaths"] == [str(base)]
+        elif conda:
+            assert container["filesystem"]["enumeratePaths"] == [str(native)]
+        else:
+            assert "filesystem" not in container
         for path in (base / "python.exe", base / "python313.dll", base / "Lib", base / "DLLs"):
             assert policy.rule_for(path).access == "read"
         assert policy.rule_for(base / "unrelated").access == "none"
