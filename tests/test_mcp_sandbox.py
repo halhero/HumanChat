@@ -55,7 +55,8 @@ report = folder / (str(os.getpid()) + ".json")
 temps = {key: os.environ[key] for key in ("TEMP", "TMP", "TMPDIR")}
 for key, path in temps.items():
     (Path(path) / key).write_bytes(b"temporary")
-data = dict(pid=os.getpid(), tmp=temps["TMPDIR"], temps=temps, cwd=os.getcwd(), service=os.environ["INSTANCE"],
+data = dict(pid=os.getpid(), started=time.monotonic(), tmp=temps["TMPDIR"], temps=temps,
+            cwd=os.getcwd(), service=os.environ["INSTANCE"],
             visible=os.getenv("UNRELATED"), checks={}, requests=[])
 if "PROBE_PORT" in os.environ:
     data["loopback"] = loopback(os.environ["PROBE_PORT"])
@@ -200,6 +201,7 @@ def test_real_stdio_checks_access_and_starts_only_approved_calls(tmp_path, folde
         _check_released(reports, 3)
         assert sorted(r.get("value", "") for r in reports) == ["", "a", "c"]
         for r in reports:
+            assert r["requests"].count("tools/call") == int("value" in r)
             assert r["loopback"] in BLOCKED
             assert r["checks"] == dict(zip(map(str, files), expected))
             assert r["cwd"] == str(tmp_path) and r["visible"] is None
@@ -226,6 +228,8 @@ def test_real_retry_and_sibling_use_fresh_containers(tmp_path, folders, host_por
         assert {e.source for e in registry.registrations()} == {"mcp:docs", "mcp:retry"}
         reports = _records(downloads)
         _check_released(reports, 3)
+        first, retry = sorted(r["started"] for r in reports if r["service"] == "one")
+        assert retry - first >= 10
         for report in reports:
             assert report["loopback"] in BLOCKED
         assert sorted((r["service"], r["cwd"], len(r["requests"])) for r in reports) == [
