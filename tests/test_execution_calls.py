@@ -7,6 +7,7 @@ import sqlite3
 from dataclasses import replace
 from pathlib import Path
 from subprocess import CompletedProcess
+from unittest.mock import patch
 
 import pytest
 from langchain.agents import create_agent
@@ -42,9 +43,6 @@ from tests.model_fakes import FakeChatModel
 
 def _registry(executed, *, presets=None):
     class RecordingExecutor(SandboxExecutor):
-        def select_powershell(self, settings, defaults):
-            return PowerShell(Path("pwsh.exe"), "7.4")
-
         def run(self, argv, policy, directory, *, env_keys, stdin=b""):
             if stdin:
                 payload = json.loads(stdin)
@@ -58,8 +56,9 @@ def _registry(executed, *, presets=None):
             return CompletedProcess(argv, 0, output, b"")
 
     files, shell = presets or build_builtin_presets()
-    return ToolRegistry(bind_builtin_tools(ask_user, Settings(), RecordingExecutor(),
-                                           file_defaults=files, shell_defaults=shell))
+    with patch("human_chat.local_tool_discovery.select_powershell", return_value=PowerShell(Path("pwsh.exe"), "7.4")):
+        return ToolRegistry(bind_builtin_tools(ask_user, Settings(), RecordingExecutor(),
+                                               file_defaults=files, shell_defaults=shell))
 
 
 def _call(key, name, **args):

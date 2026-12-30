@@ -14,7 +14,7 @@ from human_chat.config import Settings
 from human_chat.sandbox import SandboxError, SandboxExecutor
 from human_chat.builtin_presets import build_builtin_presets
 from human_chat.local_tools.file_ops import FILE_ENV_KEYS
-from human_chat.sandbox import SHELL_ENV_KEYS
+from human_chat.local_tools.shell import SHELL_ENV_KEYS
 from human_chat.tool_permissions import builtin_policy, permission_delta
 
 

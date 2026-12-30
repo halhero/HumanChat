@@ -36,7 +36,7 @@ def test_production_registry_only_publishes_ready_builtins(monkeypatch, availabl
     from human_chat.tool_resources import open_tool_registry
 
     shell = PowerShell(Path("pwsh.exe"), "7.6") if available else None
-    monkeypatch.setattr("human_chat.sandbox.SandboxExecutor.select_powershell", lambda *_: shell)
+    monkeypatch.setattr("human_chat.local_tool_discovery.select_powershell", lambda *_: shell)
     with open_tool_registry(Settings(mcp_enabled=False)) as registry:
         entries = registry.registrations()
         assert [entry.name for entry in entries] == ["ask_user", "read", "write", "edit"] + (["shell"] if available else [])

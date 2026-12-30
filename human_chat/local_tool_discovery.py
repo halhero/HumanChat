@@ -8,7 +8,7 @@ from human_chat.builtin_presets import BuiltinDefaults
 from human_chat.config import Settings
 from human_chat.local_tools import file_worker
 from human_chat.local_tools.file_ops import FileSpec, file_specs
-from human_chat.local_tools.shell import ShellSpec, shell_tool
+from human_chat.local_tools.shell import ShellSpec, select_powershell, shell_tool
 from human_chat.sandbox import SandboxError, SandboxExecutor
 from human_chat.tool_registry import RegisteredTool, ToolPolicy
 from human_chat.tool_schema import builtin_schema
@@ -42,7 +42,7 @@ def bind_builtin_tools(
     for spec in file_specs(file_defaults):
         declaration = tool(spec.worker)(file_worker.OPERATIONS[spec.worker])
         entries.append(_bind_sandbox_entry(declaration, spec, executor))
-    interpreter = executor.select_powershell(settings, shell_defaults)
+    interpreter = select_powershell(settings, executor, shell_defaults)
     if interpreter is not None:
         entries.append(_bind_sandbox_entry(shell_tool(interpreter), ShellSpec(interpreter, shell_defaults), executor))
     return entries

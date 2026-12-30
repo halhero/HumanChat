@@ -1,7 +1,9 @@
-"""PowerShell command preparation, model-visible grants and approval details."""
+"""PowerShell probing, model-visible grants, approval and command execution."""
 
 from copy import deepcopy
 from dataclasses import dataclass, field
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from jsonschema import Draft202012Validator
 from langchain_core.tools import StructuredTool
@@ -9,11 +11,43 @@ from langgraph.func import task
 
 from human_chat.builtin_presets import BuiltinDefaults
 from human_chat.local_tools.preparation import PreparedBuiltin, prepared_builtin, request_codec
-from human_chat.powershell import PowerShell, read_only_command
+from human_chat.logging_config import get_logger
+from human_chat.powershell import PowerShell, candidates, read_only_command
+from human_chat.sandbox import SandboxError
 from human_chat.tool_permissions import PermissionDenied, builtin_policy, permission_delta
 from human_chat.tool_registry import ToolPolicy
 from human_chat.tool_schema import FILE_ACCESS, NETWORK_ACCESS, PERMISSION_REQUEST, ModelFields, workspace_instructions
 
+
+logger = get_logger(__name__)
+SHELL_ENV_KEYS = ("SYSTEMROOT", "LOCALAPPDATA", "USERPROFILE", "PATH", "PATHEXT", "COMSPEC", "WINDIR",
+                  "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA", "APPDATA", "PSMODULEPATH")
+
+
+def select_powershell(settings, executor, defaults: BuiltinDefaults) -> PowerShell | None:
+    """Startup selection, before registration. Probe only the interpreter, never user input."""
+    selected = None
+    try:
+        with TemporaryDirectory() as directory:
+            work = Path(directory) / "probe"
+            work.mkdir()
+            for candidate in candidates():
+                policy = builtin_policy(settings, work, defaults=defaults)
+                try:
+                    result = executor.run(candidate.argv("$PSVersionTable.PSVersion.ToString()"),
+                                          policy, work, env_keys=SHELL_ENV_KEYS)
+                except SandboxError as exc:
+                    logger.warning("PowerShell probe failed for %s: %s", candidate.executable, exc)
+                    continue
+                version = result.stdout.decode("utf-8-sig", errors="replace").strip()
+                if result.returncode == 0 and not result.stderr.strip() and version.startswith(candidate.version + "."):
+                    selected = PowerShell(candidate.executable, version)
+                    break
+                logger.warning("PowerShell unavailable in MXC: %s (exit %s)",
+                               candidate.executable, result.returncode)
+    except (OSError, PermissionDenied) as exc:
+        logger.warning("PowerShell probe failed: %s", exc)
+    return selected
 
 def shell_tool(interpreter: PowerShell) -> StructuredTool:
     description = f"使用 PowerShell {interpreter.version} 在本次会话工作目录执行命令，按完整命令判断审批。"
@@ -89,4 +123,12 @@ class ShellSpec:
         return tuple((item["path"], item["access"]) for item in files)
 
     def execute(self, executor, arguments, policy, work_dir):
-        return executor.execute_shell(self.interpreter, arguments["command"], policy, work_dir)
+        result = executor.run(self.interpreter.argv(arguments["command"]), policy, work_dir, env_keys=SHELL_ENV_KEYS)
+        text = result.stdout.decode("utf-8-sig", errors="replace")
+        if result.stderr:
+            text += "\n标准错误：" + result.stderr.decode("utf-8-sig", errors="replace")
+        if result.returncode or result.stderr.strip():
+            raise SandboxError(
+                f"命令退出码 {result.returncode}。可能已部分执行，无法确认哪些修改已生效，请先核实结果。\n{text}"
+            )
+        return text or "命令退出码 0，无输出。"

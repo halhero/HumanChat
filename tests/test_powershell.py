@@ -11,6 +11,7 @@ from subprocess import CompletedProcess
 import pytest
 
 import human_chat.sandbox as sandbox
+from human_chat.local_tools import shell as shell_module
 import human_chat.tool_permissions as permissions
 from human_chat.agent.ask_user import ask_user
 from human_chat.config import Settings
@@ -54,11 +55,11 @@ def test_shell_through_application_keeps_review_and_run_identical(
     from tests.model_fakes import FakeChatModel
 
     if fallback:
-        windows_ps = next((p for p in sandbox.candidates() if p.version == "5.1"), None)
+        windows_ps = next((p for p in shell_module.candidates() if p.version == "5.1"), None)
         if windows_ps is None:
             pytest.skip("requires Windows PowerShell 5.1")
         missing = PowerShell(tmp_path / "missing.exe", "7")
-        monkeypatch.setattr(sandbox, "candidates", lambda: iter([missing, windows_ps]))
+        monkeypatch.setattr(shell_module, "candidates", lambda: iter([missing, windows_ps]))
 
     # MXC puts the Temp PSDrive under the real Windows profile. Isolate the
     # session directory itself instead of moving the OS profile for this test.
@@ -112,12 +113,12 @@ def test_shell_through_application_keeps_review_and_run_identical(
 @pytest.mark.parametrize(("available", "expected"), [(["7", "5.1"], "7"), (["5.1"], "5.1"), ([], None)])
 def test_select_and_execute_using_the_same_interpreter(tmp_path, monkeypatch, available, expected):
     candidates = [PowerShell(Path(name), version) for name, version in [("pwsh.exe", "7"), ("powershell.exe", "5.1")]]
-    monkeypatch.setattr(sandbox, "candidates", lambda: iter(candidates))
+    monkeypatch.setattr(shell_module, "candidates", lambda: iter(candidates))
     executor = SandboxExecutor()
     launched = []
 
     def run(argv, policy, work_dir, *, env_keys):
-        assert env_keys == sandbox.SHELL_ENV_KEYS and "-NoProfile" in argv
+        assert env_keys == shell_module.SHELL_ENV_KEYS and "-NoProfile" in argv
         config = sandbox._builtin_config(argv, policy, work_dir, work_dir / "temp", env_keys)
         assert config["ui"]["disable"] is False
         full = base64.b64decode(argv[-1]).decode("utf-16-le")
@@ -165,7 +166,7 @@ def test_select_and_execute_using_the_same_interpreter(tmp_path, monkeypatch, av
 def test_probe_exception_and_unconfirmed_changes_keep_call_ids(tmp_path, monkeypatch):
     executor = SandboxExecutor()
     candidates = [PowerShell(Path("pwsh.exe"), "7"), PowerShell(Path("powershell.exe"), "5.1")]
-    monkeypatch.setattr(sandbox, "candidates", lambda: iter(candidates))
+    monkeypatch.setattr(shell_module, "candidates", lambda: iter(candidates))
     started = []
     write = "Add-Content 'A' 'first'; Add-Content 'B' 'second'"
 
@@ -197,12 +198,13 @@ def test_probe_exception_and_unconfirmed_changes_keep_call_ids(tmp_path, monkeyp
     assert all(part in replies["partial"].content for part in ("退出码 0", "first done", "B: access denied", "无法确认"))
     assert all(part in replies["timeout"].content for part in ("超时", "120 秒", "partial output"))
 
+
 @pytest.mark.parametrize("binding_lost", [False, True])
 def test_probe_rebinds_before_each_candidate(tmp_path, monkeypatch, binding_lost):
     files, shell = build_builtin_presets()
     shell = replace(shell, documents=shell.ordinary)
     candidates = [PowerShell(Path("pwsh.exe"), "7"), PowerShell(Path("powershell.exe"), "5.1")]
-    monkeypatch.setattr(sandbox, "candidates", lambda: iter(candidates))
+    monkeypatch.setattr(shell_module, "candidates", lambda: iter(candidates))
     first, second = tmp_path / "before", tmp_path / "after"
     first.mkdir()
     second.mkdir()

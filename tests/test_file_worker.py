@@ -20,6 +20,7 @@ from human_chat.builtin_presets import build_builtin_presets
 from human_chat.local_tool_discovery import _bind_sandbox_entry
 from human_chat.local_tools.file_ops import FILE_ENV_KEYS, file_specs
 from human_chat.local_tools import file_worker
+from human_chat.local_tools.shell import SHELL_ENV_KEYS
 from human_chat.sandbox import SandboxError, SandboxExecutor
 from human_chat.tool_permissions import builtin_policy
 from human_chat.tool_registry import ToolRegistry
@@ -38,7 +39,7 @@ def executor(monkeypatch):
 
     def check_config(command, policy, work_dir, temp, env_keys):
         config = encode(command, policy, work_dir, temp, env_keys)
-        assert env_keys in (FILE_ENV_KEYS, sandbox.SHELL_ENV_KEYS)
+        assert env_keys in (FILE_ENV_KEYS, SHELL_ENV_KEYS)
         assert config["ui"]["disable"] is (env_keys == FILE_ENV_KEYS)
         assert config["process"]["timeout"] == 120000
         return config
