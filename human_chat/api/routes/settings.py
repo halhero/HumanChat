@@ -15,7 +15,7 @@ from openai import APIConnectionError, APIStatusError, APITimeoutError
 from starlette.concurrency import run_in_threadpool
 
 from human_chat.api.errors import ApiError
-from human_chat.api.dependencies import require_local_request
+from human_chat.api.dependencies import HumanChatApplicationDependency, require_local_request
 from human_chat.logging_config import get_logger
 from human_chat.voice.http import should_trust_environment_proxy
 from human_chat.voice.resources import create_stt_service, create_tts_service
@@ -33,6 +33,11 @@ def invalid(message):
 
 
 router = APIRouter(prefix="/settings", tags=["settings"], dependencies=[Depends(require_local_request)])
+
+
+@router.get("/mcp-status")
+def get_mcp_status(application: HumanChatApplicationDependency):
+    return application.mcp_startup_snapshot()
 
 
 def settings_snapshot(state):

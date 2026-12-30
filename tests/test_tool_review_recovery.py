@@ -117,7 +117,7 @@ def test_live_mcp_checks_identity_redaction_and_expiry(monkeypatch, tmp_path, de
         return "done"
 
     registry = ToolRegistry([RegisteredTool(action, "mcp:original", execution_mode="mcp_remote")])
-    monkeypatch.setattr(application, "open_tool_registry", lambda _: nullcontext(registry))
+    monkeypatch.setattr(application, "open_tool_registry", lambda settings, startup: nullcontext(registry))
     model = FakeChatModel([AIMessage(content="", tool_calls=[_call("controlled", "action", api_key="fixture-secret")]),
                            AIMessage(content="done")])
     monkeypatch.setattr(graph, "create_chat_model", lambda _: model)
@@ -173,7 +173,7 @@ def test_restart_discards_legacy_executor_interrupt_and_new_call_needs_approval(
         calls.append(value)
         return "done"
 
-    def registry(_):
+    def registry(settings, startup):
         return nullcontext(ToolRegistry([
             RegisteredTool(record.model_copy(update={"name": name}), "mcp:docs", execution_mode="mcp_stdio")
             for name in ("docs_a", "docs_b")
@@ -247,9 +247,11 @@ def test_http_graph_interrupt_survives_restart_without_business_approval(monkeyp
     with client() as http:
         assert http.post("/api/v1/settings/start").is_success
         assert http.get("/api/v1/health").is_success
+        assert http.get("/api/v1/settings/mcp-status").json() == {"enabled": False, "services": []}
         remote = TestClient(http.app, client=("192.0.2.42", 5010))
         try:
             assert remote.get("/api/v1/settings").status_code == 403
+            assert remote.get("/api/v1/settings/mcp-status").status_code == 403
             assert remote.get("/api/v1/health").is_success
             assert remote.get("/api/v1/sessions").is_success
         finally:

@@ -17,7 +17,7 @@ from mcp.types import AudioContent, CallToolResult, TextContent, Tool
 
 from human_chat.config import Settings
 from human_chat.mcp_config import McpServerConfig
-from human_chat.mcp_provider import McpAsyncBridge, McpToolProvider
+from human_chat.mcp_provider import McpAsyncBridge, McpStartup, McpToolProvider
 from human_chat.tool_registry import ToolRegistry
 from human_chat.tool_resources import open_tool_registry
 from tests.test_execution_calls import _call, _run
@@ -86,7 +86,7 @@ def test_http_results_reach_model_once_and_denial_sends_no_call(tmp_path, monkey
                 registry = ToolRegistry()
                 config = McpServerConfig(connection={"transport": "streamable_http",
                                                      "url": f"http://127.0.0.1:{http.server_port}/mcp"})
-                bridge.run(provider.publish(registry, {"docs": config}), timeout=12, operation="discovery")
+                bridge.run(provider.publish(registry, {"docs": config}, McpStartup()), timeout=12, operation="discovery")
                 reviews = []
 
                 def decide(item):
@@ -247,7 +247,7 @@ def test_remote_timeout_releases_client_after_reply(tmp_path, monkeypatch, close
             path.write_text(json.dumps({"servers": {"docs": {"tool_timeout_seconds": 1,
                 "connection": {"transport": "streamable_http", "url": f"http://127.0.0.1:{http.server_port}/mcp"}}}}))
             settings = Settings(mcp_enabled=True, mcp_config_path=path)
-            registry = owner.enter_context(open_tool_registry(settings))
+            registry = owner.enter_context(open_tool_registry(settings, McpStartup()))
             assert published.wait(5)
             calls = [_call(case, "docs_ticket", case=case) for case in ("slow", "fast")]
             result = caller.submit(_run, registry, tmp_path, calls, lambda _: "approve")

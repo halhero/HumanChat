@@ -1,8 +1,50 @@
 import { ArrowLeft, Check, FolderOpen, LoaderCircle, Play, Plug } from "lucide-react";
-import { useRef, useState } from "react";
-import { applySettings, testSettings, type ModelTest, type SettingsEdits, type SettingsSnapshot } from "../settingsClient";
+import { useEffect, useRef, useState } from "react";
+import { applySettings, getMcpStartup, testSettings, type McpStartup, type ModelTest, type SettingsEdits, type SettingsSnapshot } from "../settingsClient";
 import { avatarPresets } from "./AssistantView";
 import { SpeakerEnrollment } from "./SpeakerEnrollment";
+
+const startupLabels = { disabled: "未启用", starting: "启动中", success: "启动成功", failed: "启动失败" };
+
+function McpStartupStatus() {
+  const [snapshot, setSnapshot] = useState<McpStartup | "error" | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    let timer: number | undefined;
+    async function refresh() {
+      try {
+        const result = await getMcpStartup(signal);
+        if (signal.aborted) return;
+        setSnapshot(result);
+        if (result.services.some(row => row.status === "starting")) {
+          timer = window.setTimeout(refresh, 1500);
+        }
+      } catch {
+        if (!signal.aborted) setSnapshot("error");
+      }
+    }
+    void refresh();
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, []);
+
+  return <section aria-live="polite">
+    <h2>MCP 启动状态</h2>
+    {!snapshot ? <p>正在读取…</p> :
+      snapshot === "error" ? <p>暂时无法获取 MCP 状态</p> :
+      !snapshot.enabled ? <p>MCP 未开启</p> :
+      !snapshot.services.length ? <p>未配置 MCP 服务</p> :
+      <dl className="mcp-startup">{snapshot.services.map(({ name, status, reason }) =>
+        <div key={name}>
+          <dt>{name}</dt>
+          <dd className={status}>{startupLabels[status]}{reason && `：${reason}`}</dd>
+        </div>
+      )}</dl>}
+  </section>;
+}
 
 const models = {
   chat: ["llm_base_url", "llm_model", "openai_api_key"],
@@ -108,6 +150,7 @@ export function Settings({ snapshot, onSaved, onClose }: {
       <section><h2>回复文字</h2>{field("reply_language","屏幕回复语言")}</section>
       <section><h2>聊天模型</h2><div className="settings-grid">{field("llm_base_url","API 地址")}{field("llm_model","模型 ID")}{field("openai_api_key","聊天 API Key")}</div>{test("chat")}</section>
       <section><h2>语音识别</h2><div className="settings-grid">{field("stt_provider","服务类型",["dashscope","openai"])}{field("stt_base_url","API 地址")}{field("stt_model","模型 ID")}{field("stt_api_key","语音识别 API Key")}</div>{test("stt")}</section>
+      {snapshot.running && <McpStartupStatus/>}
     </fieldset>
     <footer><span role="status">{feedback.save}</span><button className="primary-button" disabled={!!busy} onClick={() => void run("save")}>
       {busy === "save" ? <LoaderCircle className="spin" size={16}/> : snapshot.running ? <Check size={16}/> : <Play size={16}/>}

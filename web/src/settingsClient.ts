@@ -10,6 +10,18 @@ export interface SettingsSnapshot {
   active: { avatar: string; auto_speak: boolean; reply_language: string; text_lang: string } | null;
 }
 
+export interface McpStartup {
+  enabled: boolean;
+  services: Array<{
+    name: string;
+    status: "disabled" | "starting" | "success" | "failed";
+    reason: string | null;
+  }>;
+}
+
+export const getMcpStartup = (signal: AbortSignal) =>
+  requestJson<McpStartup>("/settings/mcp-status", { signal });
+
 export async function getSettings(signal: AbortSignal): Promise<SettingsSnapshot | "remote"> {
   const res = await fetch(API_BASE + "/settings", { signal });
   if (res.ok) return res.json();

@@ -18,6 +18,7 @@ from human_chat.config import Settings
 from human_chat.llm import create_chat_model, create_embeddings
 from human_chat.logging_config import get_logger
 from human_chat.memory.context import MemoryContextBuilder
+from human_chat.mcp_provider import McpStartup
 from human_chat.memory.resources import MemoryResource, open_memory_resource
 from human_chat.memory.worker import MemoryWorker, open_memory_worker
 from human_chat.messages import SourceMessage, message_text, new_source
@@ -98,6 +99,7 @@ class HumanChatApplication:
         memory: MemoryResource,
         memory_worker: MemoryWorker | None,
         tool_registry: ToolRegistry,
+        mcp_startup: McpStartup,
         voice: VoiceResource,
     ) -> None:
         self._settings = settings
@@ -106,8 +108,12 @@ class HumanChatApplication:
         self._checkpoint = checkpoint
         self._memory = memory
         self._tool_registry = tool_registry
+        self._mcp_startup = mcp_startup
         self._voice = voice
         self._memory_worker = memory_worker
+
+    def mcp_startup_snapshot(self) -> dict:
+        return self._mcp_startup.snapshot()
 
     def status(self) -> ApplicationStatus:
         return ApplicationStatus(
@@ -375,11 +381,12 @@ def open_human_chat_application(
     repository = session_repository or JsonSessionRepository(settings.session_dir)
     if character is None:
         character = load_character(settings.character_path)
+    mcp_startup = McpStartup()
     embeddings = create_embeddings(settings) if settings.memory_semantic_enabled else None
     with (
         open_checkpointer(settings) as checkpoint,
         open_memory_resource(settings, embeddings=embeddings) as memory,
-        open_tool_registry(settings) as tool_registry,
+        open_tool_registry(settings, mcp_startup) as tool_registry,
         open_voice_resource(settings, character) as voice,
     ):
         memory_llm = create_chat_model(settings, for_memory=True)
@@ -409,6 +416,7 @@ def open_human_chat_application(
                 memory=memory,
                 memory_worker=worker,
                 tool_registry=tool_registry,
+                mcp_startup=mcp_startup,
                 voice=voice,
             )
 

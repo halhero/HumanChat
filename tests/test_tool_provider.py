@@ -37,7 +37,7 @@ def test_production_registry_only_publishes_ready_builtins(monkeypatch, availabl
 
     shell = PowerShell(Path("pwsh.exe"), "7.6") if available else None
     monkeypatch.setattr("human_chat.local_tool_discovery.select_powershell", lambda *_: shell)
-    with open_tool_registry(Settings(mcp_enabled=False)) as registry:
+    with open_tool_registry(Settings(mcp_enabled=False), mcp.McpStartup()) as registry:
         entries = registry.registrations()
         assert [entry.name for entry in entries] == ["ask_user", "read", "write", "edit"] + (["shell"] if available else [])
         assert entries[0].tool is ask_user
@@ -244,7 +244,7 @@ def test_registry_exit_waits_for_discovery_cleanup_and_cancels_retry_and_queue(m
     monkeypatch.setattr(mcp, "_load_mcp_client_class", lambda: object)
     monkeypatch.setattr(mcp.McpToolProvider, "_discover_tools", discover)
     monkeypatch.setattr(mcp.asyncio, "sleep", retry_delay)
-    resources = tool_resources.open_tool_registry(Settings(mcp_enabled=True, mcp_config_path=tmp_path / "unused"))
+    resources = tool_resources.open_tool_registry(Settings(mcp_enabled=True, mcp_config_path=tmp_path / "unused"), mcp.McpStartup())
     registry = resources.__enter__()
     initial = registry.registrations()
     with ThreadPoolExecutor(max_workers=1) as executor:
@@ -277,7 +277,7 @@ def test_removed_policy_is_invalid_even_on_disabled_service(tmp_path, scope):
     path = tmp_path / "mcp.json"
     path.write_text(json.dumps(config), encoding="utf-8")
     with pytest.raises(McpConfigError, match="read_only"):
-        with open_tool_registry(Settings(mcp_enabled=True, mcp_config_path=path)):
+        with open_tool_registry(Settings(mcp_enabled=True, mcp_config_path=path), mcp.McpStartup()):
             pytest.fail("MCP startup accepted a removed policy field")
 
 
@@ -296,7 +296,7 @@ def test_local_stdio_mcp_adapter_discovers_and_invokes_real_proxy(tmp_path):
     bridge = McpAsyncBridge()
     try:
         provider = mcp.McpToolProvider(Settings(mcp_config_path=tmp_path / "mcp.json"), bridge, concurrency=1, environment={})
-        bridge.submit(provider.publish(registry, {"fixture": server})).result(timeout=30)
+        bridge.submit(provider.publish(registry, {"fixture": server}, mcp.McpStartup())).result(timeout=30)
         entry, = registry.registrations()
         assert entry.original_name == "echo.text" and entry.execution_mode == "mcp_stdio"
         assert entry.name.startswith("fixture_echo_text__")
@@ -336,10 +336,14 @@ def test_servers_publish_independently_and_return_slot_during_retry(monkeypatch,
         monkeypatch.setattr(mcp, "_load_mcp_client_class", lambda: object)
         monkeypatch.setattr(mcp.McpToolProvider, "_discover_tools", discover)
         monkeypatch.setattr(mcp.asyncio, "sleep", delay)
-        task = asyncio.create_task(provider.publish(registry, config.servers))
+        startup = mcp.McpStartup()
+        startup.configure(config.servers)
+        task = asyncio.create_task(provider.publish(registry, config.servers, startup))
         await asyncio.wait_for(fast_finished.wait(), timeout=2)
+        assert startup.snapshot()["services"][0]["status"] == "starting"
         resume_retry.set()
         await asyncio.wait_for(task, timeout=2)
+        assert [r["status"] for r in startup.snapshot()["services"]] == ["success", "success"]
         assert calls == ["docs", "docs_search", "docs"]
         fast, files, other = registry.registrations()
         assert (fast.source, fast.original_name) == ("mcp:docs_search", "files")

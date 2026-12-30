@@ -33,7 +33,6 @@ from human_chat.config import Settings
 from human_chat.logging_config import get_logger
 from human_chat.mcp_stdio import McpLaunchError, discover_stdio_tools
 from human_chat.mcp_config import (
-    McpConfigError,
     McpServerConfig,
     resolve_mcp_connection,
 )
@@ -249,6 +248,33 @@ class McpAsyncBridge:
             self._loop.close()
 
 
+class McpStartup:
+    """One application's discovery outcomes, independent of tool availability."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._enabled = False
+        self._services = {}
+
+    def configure(self, servers: dict[str, McpServerConfig]):
+        rows = {name: ("starting" if server.enabled else "disabled", None)
+                for name, server in servers.items()}
+        with self._lock:
+            self._enabled = True
+            self._services = rows
+
+    def finish(self, name: str, reason: str | None = None):
+        with self._lock:
+            self._services[name] = ("failed" if reason else "success", reason)
+
+    def snapshot(self):
+        with self._lock:
+            return {"enabled": self._enabled, "services": [
+                {"name": name, "status": status, "reason": reason}
+                for name, (status, reason) in self._services.items()
+            ]}
+
+
 class McpToolProvider:
     """Discover each server independently on the bridge that owns its tools."""
 
@@ -258,55 +284,57 @@ class McpToolProvider:
         self._bridge = bridge
         self._environment = environment
 
-    async def publish(self, registry: ToolRegistry, enabled_servers: dict[str, McpServerConfig]):
+    async def publish(self, registry: ToolRegistry, enabled_servers: dict[str, McpServerConfig], startup: McpStartup):
         try:
             client_class = _load_mcp_client_class()
         except McpDependencyError:
-            logger.exception("MCP adapter unavailable; local tools remain available")
+            for name in enabled_servers:
+                startup.finish(name, "MCP 适配器不可用")
+            logger.error("MCP adapter unavailable; local tools remain available")
             return
 
         semaphore = asyncio.Semaphore(self._concurrency)
-
         tasks = [
-            asyncio.create_task(self._publish_server(name, server, registry, semaphore, client_class),
+            asyncio.create_task(self._publish_server(name, server, registry, semaphore, client_class, startup),
                                 name=f"mcp-discovery:{name}")
             for name, server in enabled_servers.items()
         ]
         for task, result in zip(tasks, await asyncio.gather(*tasks, return_exceptions=True)):
             if isinstance(result, Exception):
-                logger.error("Unhandled discovery failure in %s", task.get_name(), exc_info=result)
+                logger.error("Unhandled discovery failure in %s", task.get_name())
 
-    async def _publish_server(self, name, server, registry, semaphore, client_class):
+    async def _publish_server(self, name, server, registry, semaphore, client_class, startup):
+        reason = "连接配置无法解析"
         try:
             connection = resolve_mcp_connection(name, server, self._settings.mcp_config_path.parent,
                                                 environment=self._environment)
-        except McpConfigError:
-            logger.exception("Invalid MCP connection configuration for %s", name)
-            return
+            reason = "工具发现失败"
+            for attempt in (1, 2):
+                try:
+                    async with semaphore:
+                        tools = await asyncio.wait_for(self._discover_tools(name, connection, client_class),
+                                                       timeout=server.startup_timeout_seconds)
+                    break
+                except McpDependencyError:
+                    reason = "MCP 依赖不可用"
+                    raise
+                except Exception as exc:
+                    if attempt == 2:
+                        if isinstance(exc, TimeoutError):
+                            reason = "连接超时"
+                        raise
+                    logger.warning("MCP discovery failed for %s; retry in 10s", name)
+                    await asyncio.sleep(10)
 
-        for attempt in (1, 2):
-            try:
-                async with semaphore:
-                    tools = await asyncio.wait_for(self._discover_tools(name, connection, client_class),
-                                                   timeout=server.startup_timeout_seconds)
-            except McpDependencyError:
-                logger.exception("MCP dependency unavailable for %s", name)
-                return
-            except Exception:
-                if attempt == 2:
-                    logger.exception("MCP discovery failed twice: %s", name)
-                    return
-                logger.warning("MCP discovery failed for %s; retry in 10s", name, exc_info=True)
-                await asyncio.sleep(10)
-            else:
-                break
-
-        try:
+            reason = "工具注册失败"
             entries = self._build_registrations(name, server, tools)
             added = registry.register_many(entries)
         except Exception:
-            logger.exception("MCP registration failed for %s; no discovery retry", name)
+            # Never expose exceptions carrying server output, arguments or credentials.
+            startup.finish(name, reason)
+            logger.error("MCP startup failed for %s: %s", name, reason)
             return
+        startup.finish(name)
         logger.info("MCP server %s published %d new tools", name, added)
 
     def _build_registrations(

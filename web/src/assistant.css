@@ -42,6 +42,11 @@
   border: 1px solid #cdd6d0; border-radius: 5px; background: white; margin-right: 8px;
   padding: 7px 12px; cursor: pointer; display: inline-flex; gap: 6px; align-items: center;
 }
+.mcp-startup { margin: 0; font-size: 14px; }
+.mcp-startup > div { display: flex; justify-content: space-between; gap: 16px; padding: 6px 0; overflow-wrap: anywhere; }
+.mcp-startup dd { margin: 0; color: #57675c; text-align: right; }
+.mcp-startup .success { color: #126148; }
+.mcp-startup .failed { color: #a33328; }
 .settings-grid { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 12px 18px; }
 .settings-field { display: grid; gap: 5px; min-width: 0; font-size: 14px; }
 .settings-field small { color: #59675f; }

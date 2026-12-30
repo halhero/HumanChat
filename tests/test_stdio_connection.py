@@ -11,7 +11,7 @@ import pytest
 
 from human_chat.config import Settings
 from human_chat.mcp_config import McpConfigError, McpServerConfig, resolve_mcp_connection
-from human_chat.mcp_provider import McpAsyncBridge, McpToolProvider
+from human_chat.mcp_provider import McpAsyncBridge, McpStartup, McpToolProvider
 from human_chat.mcp_stdio import McpLaunchError, stdio_connection
 from human_chat.tool_registry import ToolRegistry
 from tests.test_execution_calls import _call, _run
@@ -113,7 +113,7 @@ def test_stdio_discovery_retry_and_approved_calls_use_separate_connections(tmp_p
     try:
         provider = McpToolProvider(Settings(mcp_config_path=config / "mcp.json"), bridge, concurrency=2, environment={"TEST_TOKEN": "explicit"})
         registry = ToolRegistry()
-        bridge.run(provider.publish(registry, servers), timeout=18, operation="stdio simulation")
+        bridge.run(provider.publish(registry, servers, McpStartup()), timeout=18, operation="stdio simulation")
         assert sorted(closed) == ["docs", "retry"]
         reviews = []
 

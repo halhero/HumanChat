@@ -14,7 +14,7 @@ from human_chat.config import Settings
 from human_chat.conversation.interactions import TurnInteractions
 from human_chat.conversation.models import ConversationTurn
 from human_chat.mcp_config import McpServerConfig
-from human_chat.mcp_provider import McpAsyncBridge, McpToolProvider
+from human_chat.mcp_provider import McpAsyncBridge, McpStartup, McpToolProvider
 from human_chat.session_workspace import create_workspace
 from human_chat.tool_registry import ToolRegistry
 from human_chat.tool_resources import open_tool_registry
@@ -133,7 +133,8 @@ def test_real_discovery_and_each_approval_without_mxc(tmp_path, monkeypatch):
     config = tmp_path / "mcp.json"
     config.write_text(json.dumps({"servers": {"docs": _server(reports).model_dump()}}), encoding="utf-8")
     work = create_workspace("one")
-    with open_tool_registry(Settings(mcp_enabled=True, mcp_config_path=config)) as registry:
+    startup = McpStartup()
+    with open_tool_registry(Settings(mcp_enabled=True, mcp_config_path=config), startup) as registry:
         deadline = time.monotonic() + 15
         while not (entries := [e for e in registry.registrations() if e.source == "mcp:docs"]):
             assert time.monotonic() < deadline, "discovery did not publish"
@@ -145,6 +146,9 @@ def test_real_discovery_and_each_approval_without_mxc(tmp_path, monkeypatch):
         for key, decision, expected in [("A", "approve", 2), ("B", "reject", 2), ("C", "approve", 3)]:
             asyncio.run(_decide(registry, work, entry.name, key, decision))
             _check_released(_records(reports), expected)
+        assert startup.snapshot() == {"enabled": True, "services": [
+            {"name": "docs", "status": "success", "reason": None},
+        ]}
         records = _records(reports)
         assert sorted(r.get("value", "") for r in records) == ["", "A", "C"]
         for r in records:
@@ -167,8 +171,11 @@ def test_real_retry_and_sibling_use_fresh_connections(tmp_path):
         provider = McpToolProvider(settings, bridge, concurrency=2, environment={})
         first = _server(reports_dir, env={"FAIL_FIRST": "1"})
         servers = {"docs": first, "retry": second}
-        bridge.run(provider.publish(registry, servers), timeout=30, operation="publish")
+        startup = McpStartup()
+        startup.configure(servers)
+        bridge.run(provider.publish(registry, servers, startup), timeout=30, operation="publish")
         assert {e.source for e in registry.registrations()} == {"mcp:docs", "mcp:retry"}
+        assert startup.snapshot()["services"][0]["status"] == "success"
         reports = _records(reports_dir)
         _check_released(reports, 3)
         first, retry = sorted(r["started"] for r in reports if r["service"] == "one")
@@ -196,17 +203,22 @@ def test_real_timeout_and_discovery_cancel_do_not_leave_service(tmp_path):
     try:
         registry = ToolRegistry()
         provider = McpToolProvider(settings, bridge, concurrency=1, environment={})
-        bridge.run(provider.publish(registry, {"docs": _server(reports_dir, timeout=2)}),
+        startup = McpStartup()
+        servers = {"docs": _server(reports_dir, timeout=2)}
+        startup.configure(servers)
+        bridge.run(provider.publish(registry, servers, startup),
                    timeout=12, operation="publish")
         entry, = registry.registrations()
         result, _ = _run(registry, tmp_path, [_call("slow", entry.name, value="hang")], lambda _: "approve")
         assert result["slow"].status == "error" and "超时" in result["slow"].content
+        assert startup.snapshot()["services"][0]["status"] == "success"
         reports = _records(reports_dir)
         assert any(r.get("value") == "hang" for r in reports)
         _check_released(reports, 2)
 
         async def cancel():
-            task = asyncio.create_task(provider.publish(registry, {"waiting": _server(reports_dir, env={"STALL": "1"})}))
+            servers = {"waiting": _server(reports_dir, env={"STALL": "1"})}
+            task = asyncio.create_task(provider.publish(registry, servers, McpStartup()))
             while not (reports_dir / "waiting").exists():
                 await asyncio.sleep(0.02)
             task.cancel()

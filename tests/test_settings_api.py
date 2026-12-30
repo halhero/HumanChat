@@ -60,6 +60,7 @@ def test_gate_retry_single_start_and_restart_only_prefs(files, monkeypatch):
         assert snap.json()["values"]["stt_base_url"] == ""
         assert snap.json()["active"] is None
         assert api.get("/api/v1/sessions").status_code == 503
+        assert api.get(URL + "/mcp-status").status_code == 503
         failed = api.post(URL + "/start", json={"auto_speak": True})
         assert failed.status_code == 503 and "sensitive" not in failed.text
         assert not api.get(URL).json()["running"]

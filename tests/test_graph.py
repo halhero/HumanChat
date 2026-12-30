@@ -1015,7 +1015,7 @@ def test_two_executors_keep_their_workspace_across_concurrent_resumes(monkeypatc
         RegisteredTool(inspect_workspace, "test", ToolPolicy(requires_confirmation=False)),
         RegisteredTool(protected, "test"),
     ])
-    monkeypatch.setattr(application_module, "open_tool_registry", lambda _: nullcontext(registry))
+    monkeypatch.setattr(application_module, "open_tool_registry", lambda settings, startup: nullcontext(registry))
 
     def probe(mode, stage):
         name = "protected" if stage == "resume" else "inspect_workspace"
@@ -1077,7 +1077,7 @@ def test_missing_workspace_prevents_new_input_and_discards_paused_work(monkeypat
     monkeypatch.setattr(graph_module, "create_chat_model", lambda _: model)
     monkeypatch.setattr(MemoryFormation, "prepare", lambda *_: FormationPlan(operations=[]))
     registry = ToolRegistry([RegisteredTool(record, "test")])
-    monkeypatch.setattr(application_module, "open_tool_registry", lambda _: nullcontext(registry))
+    monkeypatch.setattr(application_module, "open_tool_registry", lambda settings, startup: nullcontext(registry))
     settings = isolated_settings(tmp_path)
     settings.memory_extraction_enabled = True
     character = Character(id="test", name="test", system_prompt="test", reply_language="zh")
@@ -1181,7 +1181,7 @@ def test_cancelled_tool_review_does_not_return_from_checkpoint(monkeypatch, tmp_
             {"name": "lookup_context", "args": {"value": "test"}, "id": "protected-1", "type": "tool_call"}])]),
     )
     registry = ToolRegistry([RegisteredTool(tool=lookup_context, source="test", policy=ToolPolicy())])
-    monkeypatch.setattr(application_module, "open_tool_registry", lambda settings: nullcontext(registry))
+    monkeypatch.setattr(application_module, "open_tool_registry", lambda settings, startup: nullcontext(registry))
     settings = Settings(
         openai_api_key="validation-placeholder",
         session_dir=tmp_path / "sessions",
@@ -1300,7 +1300,7 @@ def test_successive_item_reviews_and_ephemeral_bilingual_reply(monkeypatch, tmp_
     registry = ToolRegistry([RegisteredTool(tool=record, source="test", policy=ToolPolicy())])
     monkeypatch.setattr(graph_module, "create_chat_model", lambda settings: model)
     monkeypatch.setattr(application_module, "load_character", lambda path: character)
-    monkeypatch.setattr(application_module, "open_tool_registry", lambda settings: nullcontext(registry))
+    monkeypatch.setattr(application_module, "open_tool_registry", lambda settings, startup: nullcontext(registry))
     settings = Settings(openai_api_key="test", react_tool_call_limit=4, session_dir=tmp_path / "sessions",
                         checkpoint_path=tmp_path / "checkpoint.sqlite", memory_path=tmp_path / "memory.sqlite",
                         memory_extraction_enabled=False, memory_semantic_enabled=False)
