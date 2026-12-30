@@ -1,6 +1,7 @@
 """Capture actual LangChain bindings without sending anything to a provider."""
 
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 
 import httpx
@@ -8,31 +9,23 @@ import pytest
 from langchain.agents import create_agent
 from langchain.agents.middleware import AgentMiddleware, ModelRequest
 from langchain.agents.structured_output import ProviderStrategy, ToolStrategy
-from langchain.tools import ToolRuntime, tool
+from langchain.tools import tool
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_openai import ChatOpenAI
 from langgraph.runtime import Runtime
 
 import human_chat.context.budget as budget
+import human_chat.tool_permissions as permissions
+from human_chat.config import Settings
+from human_chat.sandbox import mxc_config
 from human_chat.context.execution_tools import prepare_execution_tools, prepare_model_request
 from human_chat.context.request import assemble_plan_request, assemble_react_request
 from human_chat.execution import StepResultSubmission
-from human_chat.local_tool_discovery import bind_builtin_tools
+from human_chat.builtin_presets import AccessBand, build_builtin_presets
+from tests.test_execution_calls import _registry as builtin_registry
 from human_chat.tool_registry import RegisteredTool, ToolRegistry
 from human_chat.agent.ask_user import ask_user
-
-
-@tool
-def read(path: str, runtime: ToolRuntime[dict], offset: int = 0, limit: int = 50) -> str:
-    """Read a file."""
-    raise AssertionError("not a real file tool")
-
-
-@tool
-def shell(command: str) -> str:
-    """Run a command."""
-    raise AssertionError("not a real command tool")
 
 
 @tool
@@ -41,12 +34,11 @@ def external(purpose: str) -> str:
     return purpose
 
 
-def _registry():
-    command = shell.model_copy(update={"metadata": {"supports_permission_request": True}})
-    files = [read.model_copy(update={"name": name}) for name in ("write", "edit")]
-    entries = bind_builtin_tools(ask_user, [*files, command], pytest.fail)
-    # Exercise lazy conversion, including injected runtime and optional business arguments.
-    entries.append(RegisteredTool(read, "builtin", execution_mode="sandbox"))
+def _registry(presets=None):
+    entries = list(builtin_registry([], presets=presets).registrations())
+    # Exercise lazy projection on a real declaration; keep the eager schema for comparison.
+    read = entries[1]
+    entries[1] = replace(read, model_schema=None)
     entries.extend(RegisteredTool(external.model_copy(update={"name": f"docs_{i}"}), "mcp:docs",
                                   original_name=str(i), execution_mode="mcp_remote") for i in range(4))
     return ToolRegistry(entries)
@@ -63,10 +55,19 @@ class _CaptureTools(AgentMiddleware):
 
 
 @pytest.mark.parametrize("strategy", ["react", "native", "tool"])
-def test_bound_tools_match_first_budget_and_visible_sources(monkeypatch, tmp_path, strategy):
-    registry = _registry()
+@pytest.mark.parametrize("network", [True, False])
+def test_bound_tools_match_first_budget_and_visible_sources(monkeypatch, tmp_path, strategy, network):
+    work = tmp_path / "sessions/one"
+    work.mkdir(parents=True)
+    files, shell = build_builtin_presets()
+    if not network:
+        docs = work / "Documents"
+        docs.mkdir()
+        monkeypatch.setattr(permissions, "_known_folder", lambda _: docs)
+        shell = replace(shell, allow_public_egress=False, allow_win32k=False, documents=AccessBand("read", "read"))
+    registry = _registry((files, shell))
     settings = SimpleNamespace(chat_context_tokens=32000, chat_output_tokens=1000)
-    initial = prepare_execution_tools(registry, tmp_path)
+    initial = prepare_execution_tools(registry, work)
     budgets, wire = [], []
     count = budget.payload_tokens
 
@@ -107,7 +108,7 @@ def test_bound_tools_match_first_budget_and_visible_sources(monkeypatch, tmp_pat
             monkeypatch.setattr(ChatOpenAI, "_generate", native)
         agent = create_agent(llm, tools=[ask_user], middleware=[_CaptureTools(registry, settings)],
                              response_format=response_format)
-        output = agent.invoke({"messages": messages}, context={"initial_tools": initial, "work_dir": tmp_path})
+        output = agent.invoke({"messages": messages}, context={"initial_tools": initial, "work_dir": work})
     if response_format:
         assert output["structured_response"].result == "ok"
     [sent] = wire
@@ -122,15 +123,31 @@ def test_bound_tools_match_first_budget_and_visible_sources(monkeypatch, tmp_pat
     schemas = {s["function"]["name"]: s["function"]["parameters"] for s in sent["tools"]}
     assert "external" not in schemas and len(schemas) == len(sent["tools"]) == 9 + (strategy == "tool")
     assert set(schemas["ask_user"]["properties"]) == {"question"}
-    for name in ("read", "write", "edit"):
-        assert set(schemas[name]["required"]) == {"path", "purpose"}
-        assert set(schemas[name]["properties"]) == {"path", "purpose", "offset", "limit"}
+    for name, required, optional in [
+        ("read", {"path", "purpose"}, {"offset", "limit"}),
+        ("write", {"path", "content", "purpose"}, set()),
+        ("edit", {"path", "old_text", "new_text", "purpose"}, set()),
+    ]:
+        assert set(schemas[name]["required"]) == required
+        assert set(schemas[name]["properties"]) == required | optional
         assert "purpose" not in registry.get_registration(name).tool.args
     assert schemas["shell"]["required"] == ["command"]
-    assert "permission_request" in schemas["shell"]["properties"]
+    fields = schemas["shell"]["properties"]["permission_request"]["properties"]
+    assert ("network" in fields) == network and "filesystem" in fields
+    prefix = sent["messages"][0]["content"]
+    assert ("文档目录默认只读，上限只读" in prefix) is (not network)
+    configured = initial.entries["shell"].builtin.defaults
+    policy = permissions.builtin_policy(Settings(), work, defaults=configured)
+    config = mxc_config(["pwsh"], policy, work, {})
+    assert config["ui"]["disable"] is (not network)
+    assert config["network"]["egress"]["default"] == "deny"
+    assert str(work) in config["filesystem"]["readwritePaths"]
+    if not network:
+        assert str(docs) in config["filesystem"]["readonlyPaths"]
+    assert ("联网获批后" in prefix) == network and "默认断网" in prefix
     assert "permission_request" not in registry.get_registration("shell").tool.args
     assert set(schemas["docs_0"]["properties"]) == {"purpose"}
-    assert sent["messages"][0]["content"].count(str(tmp_path)) == 1
+    assert sent["messages"][0]["content"].count(str(work)) == 1
     assert next(s for s in initial.schemas if s["function"]["name"] == "shell") is initial.entries["shell"].model_schema
 
 
@@ -203,3 +220,11 @@ def test_updated_permissions_replace_the_prefix_only_on_the_next_request(tmp_pat
     assert prepared.messages[0].content.count(str(tmp_path)) == 1
     assert "permission_request" in prepared.messages[0].content
     assert "permission_request" not in messages[0].content
+
+def test_win32k_is_not_a_model_permission_group(tmp_path):
+    registry = _registry()
+    read = registry.get_registration("read")
+    write = registry.get_registration("write")
+    changed = replace(write.builtin, defaults=replace(write.builtin.defaults, allow_win32k=True))
+    tools = prepare_execution_tools(ToolRegistry([read, replace(write, builtin=changed)]), tmp_path)
+    assert "read、write：" in tools.instructions and tools.instructions.count("每次说明 purpose") == 1

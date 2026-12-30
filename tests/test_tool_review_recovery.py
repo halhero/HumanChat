@@ -17,6 +17,7 @@ from human_chat.character import Character
 from human_chat.conversation import ConversationService
 from human_chat.conversation.models import ReviewNotPending, TurnNotFoundError
 from human_chat.sandbox import SandboxExecutor
+from human_chat.local_tools.file_ops import FileSpec
 from human_chat.tool_registry import RegisteredTool, ToolRegistry
 from tests.application_settings import isolated_settings
 from tests.model_fakes import FakeChatModel
@@ -31,13 +32,14 @@ def test_formal_executor_progresses_while_question_is_pending(monkeypatch, tmp_p
     starts = []
     read, written = Event(), Event()
 
-    def execute(self, name, args, policy, work_dir):
+    def execute(self, executor, args, policy, work_dir):
+        name = self.worker
         assert "purpose" not in args
         starts.append((name, args["path"]))
         (read if name == "read" else written).set()
         return name
 
-    monkeypatch.setattr(SandboxExecutor, "execute", execute)
+    monkeypatch.setattr(FileSpec, "execute", execute)
     monkeypatch.setattr(SandboxExecutor, "select_powershell", lambda *_: None)
     calls = [
         _call("a", "read", path="source", purpose="input"),

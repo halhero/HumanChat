@@ -2,10 +2,14 @@
 
 from dataclasses import dataclass
 from threading import Lock
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from human_chat.logging_config import get_logger
 
+
+if TYPE_CHECKING:
+    from human_chat.local_tools.file_ops import FileSpec
+    from human_chat.local_tools.shell import ShellSpec
 
 logger = get_logger(__name__)
 INTERNAL_TOOL_NAMES = {
@@ -27,6 +31,7 @@ class RegisteredTool:
     execution_mode: Literal["host", "sandbox", "mcp_stdio", "mcp_remote"] = "host"
     original_name: str | None = None
     model_schema: dict | None = None
+    builtin: 'FileSpec | ShellSpec | None' = None
 
     @property
     def name(self) -> str:

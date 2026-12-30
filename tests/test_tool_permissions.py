@@ -8,10 +8,14 @@ from pathlib import Path
 
 import pytest
 
+from human_chat.builtin_presets import AccessBand, build_builtin_presets
 from human_chat.config import Settings
 from human_chat.tool_permissions import (
     PathRule, PermissionDenied, builtin_policy, merge_rules, permission_delta, resolve_target,
 )
+
+
+FILE, SHELL = build_builtin_presets()
 
 
 def _ask(path, mode="read_write", why="导出"):
@@ -30,7 +34,7 @@ def test_file_and_command_share_target_but_not_defaults(workspace, tmp_path):
     target = resolve_target("sub/../report", workspace)
     assert target == workspace / "report"
     for shell in (False, True):
-        base = builtin_policy(Settings(), workspace, shell=shell, temp_dir=temp)
+        base = builtin_policy(Settings(), workspace, defaults=SHELL if shell else FILE).with_temp(temp)
         assert base.rule_for(temp / "output").access == "read_write"
         assert base.rule_for(tmp_path / "outside").access == "read"
         assert not permission_delta(base, [_ask(target, "read")]).filesystem
@@ -52,21 +56,48 @@ def test_file_and_command_share_target_but_not_defaults(workspace, tmp_path):
             resolve_target(path)
 
 
-def test_inheritance_does_not_create_a_read_only_boundary(workspace, tmp_path):
+def test_inheritance_does_not_create_a_read_only_boundary(workspace, tmp_path, monkeypatch):
+    import human_chat.tool_permissions as permissions
+
+    monkeypatch.setattr(permissions, "_known_folder", lambda _: pytest.fail("inherited directory lookup"))
     parent = tmp_path / "reports"
     docs = parent / "Documents"
     docs.mkdir(parents=True)
-    base = builtin_policy(Settings(), workspace, shell=True)
+    base = builtin_policy(Settings(), workspace, defaults=SHELL)
     assert base.rule_for(workspace).access == "read_write"
     inherited = permission_delta(base, [_ask(parent)])
     assert docs not in inherited.filesystem[0].exceptions
     assert inherited.apply_to(base).rule_for(docs / "file").access == "read_write"
 
-    explicit = replace(base, rules=(*base.rules, PathRule(docs, "read"), PathRule(workspace, "read")))
+    paths = {"documents": workspace, "downloads": docs}
+    monkeypatch.setattr(permissions, "_known_folder",
+                        {permissions._FOLDER_IDS[k]: v for k, v in paths.items()}.get)
+    explicit = builtin_policy(Settings(), workspace, defaults=replace(
+        SHELL, downloads=SHELL.ordinary, documents=SHELL.ordinary,
+    ))
     assert explicit.rule_for(workspace).access == "read"
     restricted = permission_delta(explicit, [_ask(parent)])
     assert docs in restricted.filesystem[0].exceptions
     assert restricted.apply_to(explicit).rule_for(docs / "file").access == "read"
+
+
+def test_only_explicit_documents_ceiling_changes(workspace, tmp_path, monkeypatch):
+    import human_chat.tool_permissions as permissions
+
+    downloads = tmp_path / "downloads"
+    downloads.mkdir()
+    paths = {"documents": workspace, "downloads": downloads}
+    monkeypatch.setattr(permissions, "_known_folder",
+                        {permissions._FOLDER_IDS[k]: v for k, v in paths.items()}.get)
+    limited = replace(SHELL, documents=AccessBand("read", "read"), downloads=SHELL.ordinary)
+    current = builtin_policy(Settings(), workspace, defaults=limited)
+    with pytest.raises(PermissionDenied, match="超过"):
+        permission_delta(current, [_ask(workspace / "out")])
+    assert permission_delta(current, [_ask(downloads / "out")]).filesystem
+    with pytest.raises(PermissionDenied, match="desktop"):
+        builtin_policy(Settings(), workspace, defaults=replace(limited, desktop=SHELL.ordinary))
+    with pytest.raises(ValueError, match="普通路径"):
+        replace(SHELL, ordinary=SHELL.workspace)
 
 
 def test_intersection_nearest_rule_and_child_exception(workspace, tmp_path):
@@ -76,7 +107,7 @@ def test_intersection_nearest_rule_and_child_exception(workspace, tmp_path):
     file = branch / "a.txt"
     rules = [PathRule(folder, "read_write"), PathRule(folder / "x" / "..", "read"),
              PathRule(branch, "read"), PathRule(file, "read_write"), PathRule(file, "read", "read")]
-    base = replace(builtin_policy(Settings(), workspace, shell=True), rules=merge_rules(rules))
+    base = replace(builtin_policy(Settings(), workspace, defaults=SHELL), rules=merge_rules(rules))
     assert base.rules == merge_rules(reversed(rules))
     assert base.rule_for(file) == PathRule(file, "read", "read")
     assert base.rule_for(tmp_path / "reports-backup").path != folder
@@ -107,7 +138,7 @@ def test_protected_subtrees_cannot_be_overridden(workspace, tmp_path):
     secret = folder / "private.sqlite"
     settings = Settings(memory_path=secret)
     for shell in (False, True):
-        base = builtin_policy(settings, workspace, shell=shell)
+        base = builtin_policy(settings, workspace, defaults=SHELL if shell else FILE)
         request = permission_delta(base, [_ask(folder)])
         assert secret in request.filesystem[0].exceptions
         effective = request.apply_to(base)
@@ -122,7 +153,7 @@ def test_protected_subtrees_cannot_be_overridden(workspace, tmp_path):
 
 
 def test_account_denial_and_ambiguous_file_stop_before_grant(workspace, tmp_path, monkeypatch):
-    base = builtin_policy(Settings(), workspace, shell=True)
+    base = builtin_policy(Settings(), workspace, defaults=SHELL)
     file = tmp_path / "normal"
     file.touch()
     if os.name == "nt":
@@ -147,7 +178,7 @@ def test_account_denial_and_ambiguous_file_stop_before_grant(workspace, tmp_path
 
 
 def test_parallel_grants_do_not_change_base_or_siblings(workspace, tmp_path):
-    base = builtin_policy(Settings(), workspace, shell=True)
+    base = builtin_policy(Settings(), workspace, defaults=SHELL)
     a, b = tmp_path / "a", tmp_path / "b"
 
     def approve(path):

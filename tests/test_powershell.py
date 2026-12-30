@@ -4,15 +4,18 @@ import asyncio
 import base64
 import shutil
 import sys
+from dataclasses import replace
 from pathlib import Path
 from subprocess import CompletedProcess
 
 import pytest
 
 import human_chat.sandbox as sandbox
+import human_chat.tool_permissions as permissions
 from human_chat.agent.ask_user import ask_user
 from human_chat.config import Settings
-from human_chat.local_tool_discovery import bind_builtin_tools, shell_tool
+from human_chat.builtin_presets import build_builtin_presets
+from human_chat.local_tool_discovery import bind_builtin_tools
 from human_chat.powershell import PowerShell, read_only_command
 from human_chat.sandbox import SandboxExecutor
 from human_chat.tool_registry import ToolRegistry
@@ -113,9 +116,9 @@ def test_select_and_execute_using_the_same_interpreter(tmp_path, monkeypatch, av
     executor = SandboxExecutor()
     launched = []
 
-    def run(argv, policy, work_dir, *, shell):
-        assert shell and "-NoProfile" in argv
-        config = sandbox._builtin_config(argv, policy, work_dir, work_dir / "temp", shell)
+    def run(argv, policy, work_dir, *, env_keys):
+        assert env_keys == sandbox.SHELL_ENV_KEYS and "-NoProfile" in argv
+        config = sandbox._builtin_config(argv, policy, work_dir, work_dir / "temp", env_keys)
         assert config["ui"]["disable"] is False
         full = base64.b64decode(argv[-1]).decode("utf-16-le")
         command = full.split("\n", 1)[1]
@@ -128,14 +131,14 @@ def test_select_and_execute_using_the_same_interpreter(tmp_path, monkeypatch, av
         return CompletedProcess(argv, 0, b"", b"")
 
     monkeypatch.setattr(executor, "run", run)
-    chosen = executor.select_powershell(Settings())
+    files, shell = build_builtin_presets()
+    registry = ToolRegistry(bind_builtin_tools(ask_user, Settings(), executor, file_defaults=files, shell_defaults=shell))
+    chosen = registry.get_registration("shell").builtin.interpreter if "shell" in registry else None
     if not expected:
         assert chosen is None and not launched
         return
     assert chosen.version == expected + ".0.1"
-    shell = shell_tool(chosen)
-    assert chosen.version in shell.description
-    registry = ToolRegistry(bind_builtin_tools(ask_user, [shell], executor.execute))
+    assert chosen.version in registry.get_registration("shell").description
     reviews = []
     script = "Write-Output 'a b'\nWrite-Output \"甲 '乙'\""
     calls = [_call("a", "shell", command=READ),
@@ -166,7 +169,7 @@ def test_probe_exception_and_unconfirmed_changes_keep_call_ids(tmp_path, monkeyp
     started = []
     write = "Add-Content 'A' 'first'; Add-Content 'B' 'second'"
 
-    def run(argv, policy, work_dir, *, shell):
+    def run(argv, policy, work_dir, *, env_keys):
         if argv[0] == "pwsh.exe":
             raise sandbox.SandboxError("程序启动失败")
         cmd = base64.b64decode(argv[-1]).decode("utf-16-le").split("\n", 1)[1]
@@ -180,9 +183,10 @@ def test_probe_exception_and_unconfirmed_changes_keep_call_ids(tmp_path, monkeyp
         ))
 
     monkeypatch.setattr(executor, "run", run)
-    chosen = executor.select_powershell(Settings())
+    files, shell = build_builtin_presets()
+    registry = ToolRegistry(bind_builtin_tools(ask_user, Settings(), executor, file_defaults=files, shell_defaults=shell))
+    chosen = registry.get_registration("shell").builtin.interpreter if "shell" in registry else None
     assert chosen.version == "5.1.1"
-    registry = ToolRegistry(bind_builtin_tools(ask_user, [shell_tool(chosen)], executor.execute))
     reviews = []
     replies, _ = _run(registry, tmp_path, [
         _call("partial", "shell", command=write), _call("timeout", "shell", command="Start-Sleep 200"),
@@ -192,3 +196,33 @@ def test_probe_exception_and_unconfirmed_changes_keep_call_ids(tmp_path, monkeyp
     assert all(message.status == "error" for message in replies.values())
     assert all(part in replies["partial"].content for part in ("退出码 0", "first done", "B: access denied", "无法确认"))
     assert all(part in replies["timeout"].content for part in ("超时", "120 秒", "partial output"))
+
+@pytest.mark.parametrize("binding_lost", [False, True])
+def test_probe_rebinds_before_each_candidate(tmp_path, monkeypatch, binding_lost):
+    files, shell = build_builtin_presets()
+    shell = replace(shell, documents=shell.ordinary)
+    candidates = [PowerShell(Path("pwsh.exe"), "7"), PowerShell(Path("powershell.exe"), "5.1")]
+    monkeypatch.setattr(sandbox, "candidates", lambda: iter(candidates))
+    first, second = tmp_path / "before", tmp_path / "after"
+    first.mkdir()
+    second.mkdir()
+    launched = []
+
+    def lookup(_):
+        return first if not launched else (None if binding_lost else second)
+
+    def run(argv, policy, work_dir, *, env_keys):
+        launched.append(argv[0])
+        current = first if len(launched) == 1 else second
+        assert policy.rule_for(current).path == current
+        if current == first:
+            raise sandbox.SandboxError("first unavailable")
+        assert policy.rule_for(first).path != first
+        return CompletedProcess(argv, 0, b"5.1.2", b"")
+
+    monkeypatch.setattr(permissions, "_known_folder", lookup)
+    executor = SandboxExecutor()
+    monkeypatch.setattr(executor, "run", run)
+    entries = bind_builtin_tools(ask_user, Settings(), executor, file_defaults=files, shell_defaults=shell)
+    assert [e.name for e in entries] == ["ask_user", "read", "write", "edit"] + ([] if binding_lost else ["shell"])
+    assert launched == (["pwsh.exe"] if binding_lost else ["pwsh.exe", "powershell.exe"])

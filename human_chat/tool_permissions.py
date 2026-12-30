@@ -5,13 +5,12 @@ import os
 import stat
 from dataclasses import dataclass, replace
 from pathlib import Path
+from uuid import UUID
 
+from human_chat.builtin_presets import ACCESS_LEVELS as _LEVELS, AccessBand, BuiltinDefaults
 from human_chat.config import PROJECT_ROOT, Settings
 from human_chat.memory.resources import memory_sidecar_path
 from human_chat.session_workspace import workspace_root
-
-
-_LEVELS = ("none", "read", "read_write")
 
 
 class PermissionDenied(ValueError):
@@ -47,6 +46,8 @@ class PermissionPolicy:
     rules: tuple[PathRule, ...]
     denied: tuple[Path, ...]
     default_access: str
+    default_max_access: str
+    temporary: AccessBand
     # Under these roots only the listed subtrees are in scope. No session enumeration.
     private_roots: tuple[tuple[Path, tuple[Path, ...]], ...] = ()
     allow_public_egress: bool = False
@@ -66,7 +67,7 @@ class PermissionPolicy:
         )
 
     def with_temp(self, directory: Path) -> "PermissionPolicy":
-        bound = replace(self, rules=(*self.rules, PathRule(directory, "read_write")))
+        bound = replace(self, rules=(*self.rules, PathRule(directory, self.temporary.access, self.temporary.max_access)))
         if bound.rule_for(directory).access != "read_write":
             raise PermissionDenied("临时目录无法安全授权")
         return bound
@@ -77,8 +78,7 @@ class PermissionPolicy:
         for rule in self.rules:
             if target.is_relative_to(rule.path):
                 return rule
-        return PathRule(Path(target.anchor), self.default_access,
-                        "none" if self.default_access == "none" else "read_write")
+        return PathRule(Path(target.anchor), self.default_access, self.default_max_access)
 
 
 def merge_rules(rules) -> tuple[PathRule, ...]:
@@ -122,22 +122,64 @@ def mcp_run_root() -> Path:
     return Path(os.environ["LOCALAPPDATA"]) / "HumanChat/mcp-runs"
 
 
-def builtin_policy(settings: Settings, work_dir: Path, *, shell: bool, temp_dir: Path | None = None) -> PermissionPolicy:
+_FOLDER_IDS = {
+    "desktop": "B4BFCC3A-DB2C-424C-B029-7FE99A87C641",
+    "documents": "FDD39AD0-238F-46AF-ADB4-6C85480369C7",
+    "downloads": "374DE290-123F-4565-9164-39C4925E467B",
+}
+
+
+def _known_folder(folder_id: str) -> Path | None:
+    result = ctypes.c_wchar_p()
+    try:
+        status = ctypes.windll.shell32.SHGetKnownFolderPath(
+            UUID(folder_id).bytes_le, 0, None, ctypes.byref(result),
+        )
+        if status == 0 and result.value:
+            directory = resolve_target(result.value)
+            if directory.is_dir():
+                return directory.resolve(strict=True)
+        return None
+    finally:
+        ctypes.windll.ole32.CoTaskMemFree(result)
+
+
+def _bound_path(path: Path) -> Path:
+    # Keep missing suffixes such as the SQLite journal protected.
+    return resolve_target(os.path.realpath(path, strict=os.path.ALLOW_MISSING))
+
+
+def builtin_policy(settings: Settings, work_dir: Path, *, defaults: BuiltinDefaults) -> PermissionPolicy:
     home = Path.home()
-    denied = (*_protected_paths(settings), mcp_run_root())
-    # Startup probes run outside the session tree and have no current session.
     sessions = workspace_root()
+    protected = (*_protected_paths(settings), mcp_run_root())
     if work_dir.parent != sessions:
-        denied += (sessions,)
-    policy = PermissionPolicy(
-        rules=(PathRule(work_dir, "read_write" if shell else "read"),),
-        denied=denied,
-        default_access="read",
-        private_roots=((work_dir.parent, (work_dir,)), (home.parent, (home, home.parent / "Public"))),
-        allow_public_egress=shell,
-        allow_win32k=shell,
+        protected += (sessions,)
+    private_roots = ((work_dir.parent, (work_dir,)), (home.parent, (home, home.parent / "Public")))
+    rules = [PathRule(work_dir, defaults.workspace.access, defaults.workspace.max_access)]
+    try:
+        for root, exceptions in private_roots:
+            if any(_bound_path(path) != path for path in (root, *exceptions)):
+                raise PermissionDenied("无法安全绑定工作目录或用户目录")
+        denied = set(protected)
+        denied.update(_bound_path(path) for path in protected)
+        for name, band in defaults.personal_folders():
+            if band is None:
+                continue
+            path = _known_folder(_FOLDER_IDS[name])
+            if path is None:
+                raise PermissionDenied(f"无法确定预设目录：{name}")
+            rules.append(PathRule(resolve_target(str(path)), band.access, band.max_access))
+    except OSError as exc:
+        raise PermissionDenied("无法确定本次调用的权限边界") from exc
+    return PermissionPolicy(
+        rules=tuple(rules), denied=tuple(sorted(denied)),
+        default_access=defaults.ordinary.access, default_max_access=defaults.ordinary.max_access,
+        temporary=defaults.temporary,
+        private_roots=private_roots,
+        allow_public_egress=defaults.allow_public_egress, public_egress=defaults.public_egress,
+        allow_win32k=defaults.allow_win32k,
     )
-    return policy.with_temp(temp_dir) if temp_dir is not None else policy
 
 
 def _check_account_access(path: Path, access: str, directory: bool) -> None:
@@ -221,17 +263,34 @@ class PermissionRequest:
                        public_egress=base.public_egress or self.network_reason is not None)
 
 
+def _demands(filesystem):
+    demands = {}
+    for path, access, reason in filesystem:
+        path = resolve_target(path)
+        level, reasons = demands.get(path, ("none", []))
+        reasons.append(reason)
+        demands[path] = max(level, access, key=_LEVELS.index), reasons
+    return demands
+
+
+def validate_bound_policy(base, settings, work_dir, *, defaults, paths, additional) -> PermissionPolicy:
+    current = builtin_policy(settings, work_dir, defaults=defaults)
+    if current != base:
+        raise PermissionDenied("本次调用的权限边界已改变")
+    # A parent grant does not verify aliases in a separately requested child.
+    checked = {g.path: g.access for g in additional.filesystem}
+    for path, (access, _) in _demands((path, access, None) for path, access in paths).items():
+        if path not in checked or _LEVELS.index(checked[path]) < _LEVELS.index(access):
+            current.rule_for(path)
+            _target_scope(path, access)
+    return current
+
+
 def permission_delta(base: PermissionPolicy, filesystem, network_reason: str | None = None) -> PermissionRequest:
     """Given structurally valid requests, compute all increments or reject this entire call."""
     if network_reason is not None and not base.allow_public_egress:
         raise PermissionDenied("此工具不允许联网")
-    demands = {}
-    for item in filesystem:
-        path = resolve_target(item["path"])
-        level, reasons = demands.get(path, ("none", []))
-        reasons.append(item["reason"])
-        demands[path] = max(level, item["access"], key=_LEVELS.index), reasons
-
+    demands = _demands((item["path"], item["access"], item["reason"]) for item in filesystem)
     grants: dict[Path, PathGrant] = {}
     boundaries = {r.path for r in base.rules} | set(base.denied) | {root for root, _ in base.private_roots}
     for path in sorted(demands, key=lambda p: (len(p.parts), p)):

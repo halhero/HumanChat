@@ -5,21 +5,29 @@ import re
 import shutil
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from subprocess import CompletedProcess
 from threading import Event
 from unittest.mock import MagicMock
 
 import pytest
+from langchain_core.tools import tool
 
 import human_chat.sandbox as sandbox
-from human_chat.agent.ask_user import ask_user
 from human_chat.config import Settings
-from human_chat.local_tool_discovery import bind_builtin_tools, file_tools
+from human_chat.builtin_presets import build_builtin_presets
+from human_chat.local_tool_discovery import _bind_sandbox_entry
+from human_chat.local_tools.file_ops import FILE_ENV_KEYS, file_specs
+from human_chat.local_tools import file_worker
 from human_chat.sandbox import SandboxError, SandboxExecutor
 from human_chat.tool_permissions import builtin_policy
 from human_chat.tool_registry import ToolRegistry
 from tests.test_execution_calls import _call, _run
+
+
+FILE, _ = build_builtin_presets()
+SPECS = {spec.worker: spec for spec in file_specs(FILE)}
 
 
 @pytest.fixture
@@ -28,9 +36,10 @@ def executor(monkeypatch):
         pytest.skip("requires Windows MXC on PATH")
     encode = sandbox._builtin_config
 
-    def check_config(command, policy, work_dir, temp, shell):
-        config = encode(command, policy, work_dir, temp, shell)
-        assert config["ui"]["disable"] is (not shell)
+    def check_config(command, policy, work_dir, temp, env_keys):
+        config = encode(command, policy, work_dir, temp, env_keys)
+        assert env_keys in (FILE_ENV_KEYS, sandbox.SHELL_ENV_KEYS)
+        assert config["ui"]["disable"] is (env_keys == FILE_ENV_KEYS)
         assert config["process"]["timeout"] == 120000
         return config
 
@@ -39,7 +48,33 @@ def executor(monkeypatch):
 
 
 def _files(executor):
-    return ToolRegistry(bind_builtin_tools(ask_user, file_tools(), executor.execute))
+    return ToolRegistry(_bind_sandbox_entry(tool(file_worker.OPERATIONS[name]), spec, executor)
+                        for name, spec in SPECS.items())
+
+
+@pytest.mark.parametrize("exists", [False, True])
+def test_directory_during_operation_only_review_is_never_overwritten(executor, tmp_path, exists):
+    writer = replace(SPECS["write"], defaults=replace(FILE, workspace=FILE.temporary))
+    registry = ToolRegistry([_bind_sandbox_entry(tool(file_worker.write), writer, executor)])
+    work = tmp_path / "sessions/one"
+    work.mkdir(parents=True)
+    target = work / "test"
+    if exists:
+        target.write_text("keep")
+
+    def change(review):
+        assert "本次文件授权" not in repr(review)
+        assert ("覆盖已有文件" if exists else "新建文件") in repr(review)
+        if exists:
+            target.rename(work / "saved")
+        target.mkdir()
+        return "approve"
+
+    call = _call("x", "write", path="test", content="new", purpose="save")
+    replies, _ = _run(registry, work, [call], change)
+    assert replies["x"].status == "error" and target.is_dir()
+    if exists:
+        assert (work / "saved").read_text() == "keep"
 
 
 def test_read_through_agent_preserves_id_path_and_empty_success(executor, tmp_path, monkeypatch):
@@ -51,9 +86,9 @@ def test_read_through_agent_preserves_id_path_and_empty_success(executor, tmp_pa
     sent = []
     run = executor.run
 
-    def inspect(command, policy, directory, *, stdin):
+    def inspect(command, policy, directory, *, stdin, env_keys):
         sent.append(json.loads(stdin))
-        return run(command, policy, directory, stdin=stdin)
+        return run(command, policy, directory, stdin=stdin, env_keys=env_keys)
 
     monkeypatch.setattr(executor, "run", inspect)
     calls = [_call(name, "read", path=name, purpose="not sent")
@@ -86,14 +121,14 @@ def test_directory_and_text_pages_use_actual_offset(executor, tmp_path, wide):
     for name in ("src-b", "src-a"):
         (folder / name).mkdir()
         (folder / name / "ignored").touch()
-    base = builtin_policy(Settings(), work, shell=False)
+    base = builtin_policy(Settings(), work, defaults=FILE)
     for path, expected in [(text, names), (folder, ["src-a/", "src-b/", *names])]:
         rows = []
         while len(rows) < len(expected):
             args = {"path": str(path)}
             if rows:
                 args["offset"] = len(rows) + 1
-            page = executor.execute("read", args, base, work)
+            page = SPECS["read"].execute(executor, args, base, work)
             assert len(page.encode()) <= 51200
             assert not list(work.glob(".tool-*"))
             lines = page.splitlines()
@@ -109,14 +144,14 @@ def test_directory_and_text_pages_use_actual_offset(executor, tmp_path, wide):
             else:
                 assert not next_page
         assert rows == [f"{n}: {value}" for n, value in enumerate(expected, 1)]
-    assert executor.execute("read", {"path": str(work), "limit": 1}, base, work).startswith("1: 目录/\n")
+    assert SPECS["read"].execute(executor, {"path": str(work), "limit": 1}, base, work).startswith("1: 目录/\n")
 
 
 def test_missing_result_is_not_an_empty_read(monkeypatch):
     executor = SandboxExecutor()
     monkeypatch.setattr(executor, "run", lambda *a, **kw: CompletedProcess([], 1, b"", b""))
     with pytest.raises(SandboxError, match="无法确认读取"):
-        executor.execute("read", {"path": "file"}, None, None)
+        SPECS["read"].execute(executor, {"path": "file"}, None, None)
 
 
 @pytest.mark.parametrize(("name", "args"), [
@@ -166,9 +201,9 @@ def test_write_uses_only_approved_operation_and_body(executor, tmp_path, monkeyp
     payloads = []
     run = executor.run
 
-    def record(*args, stdin):
+    def record(*args, stdin, env_keys):
         payloads.append(json.loads(stdin)["arguments"])
-        return run(*args, stdin=stdin)
+        return run(*args, stdin=stdin, env_keys=env_keys)
 
     monkeypatch.setattr(executor, "run", record)
     body = '甲\n"乙"\r\n末行'
@@ -228,22 +263,22 @@ def test_same_target_reserved_until_final_exit_across_executors(tmp_path, monkey
     monkeypatch.setattr(first, "run", slow)
     monkeypatch.setattr(other, "run", fast)
     with ThreadPoolExecutor(max_workers=1) as pool:
-        active = pool.submit(first.execute, "write", args, None, one)
+        active = pool.submit(SPECS["write"].execute, first, args, None, one)
         try:
             assert entered.wait(3)
             for name in ("write", "edit", "write"):
                 with pytest.raises(SandboxError, match="正在被其他工具修改"):
-                    other.execute(name, args, None, two)
+                    SPECS[name].execute(other, args, None, two)
             assert not launches
             with pytest.raises(SandboxError, match="启动失败"):
-                other.execute("write", {**args, "path": str(two / "different")}, None, two)
+                SPECS["write"].execute(other, {**args, "path": str(two / "different")}, None, two)
         finally:
             release.set()
         with pytest.raises(SandboxError, match="超时"):
             active.result()
     for _ in range(2):
         with pytest.raises(SandboxError, match="启动失败"):
-            other.execute("write", args, None, two)
+            SPECS["write"].execute(other, args, None, two)
     assert launches == [str(two / "different"), str(target), str(target)]
 
 
@@ -251,7 +286,7 @@ def test_missing_write_reply_warns_about_possible_changes(monkeypatch):
     executor = SandboxExecutor()
     monkeypatch.setattr(executor, "run", lambda *a, **kw: CompletedProcess([], 1, b"", b""))
     with pytest.raises(SandboxError, match="无法确认文件是否已修改"):
-        executor.execute("write", {"path": "file", "content": "hello", "write_operation": "create"}, None, None)
+        SPECS["write"].execute(executor, {"path": "file", "content": "hello", "write_operation": "create"}, None, None)
 
 
 @pytest.mark.parametrize(("before", "old", "new", "after"), [

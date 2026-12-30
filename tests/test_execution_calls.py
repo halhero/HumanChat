@@ -1,7 +1,12 @@
 """Exercise the new call lifecycle in a real agent without launching business processes."""
 
 import asyncio
+import base64
+import json
 import sqlite3
+from dataclasses import replace
+from pathlib import Path
+from subprocess import CompletedProcess
 
 import pytest
 from langchain.agents import create_agent
@@ -18,6 +23,9 @@ from langgraph.runtime import RunControl
 from human_chat.agent.ask_user import ask_user
 from human_chat.agent.plan_execute.executor import StepToolLimit
 from human_chat.agent.tool_calls import ExecutorReview
+from human_chat.builtin_presets import AccessBand, build_builtin_presets
+from human_chat.powershell import PowerShell
+from human_chat.sandbox import SandboxExecutor
 from human_chat.config import Settings
 from human_chat.context.execution_tools import prepare_execution_tools
 from human_chat.context.request import assemble_plan_request, assemble_react_request
@@ -26,38 +34,32 @@ from human_chat.conversation.models import ConversationTurn, ReviewNotPending
 from human_chat.execution import PlanStep, StepResultSubmission
 from human_chat.local_tool_discovery import bind_builtin_tools
 from human_chat.session_workspace import create_workspace
+import human_chat.tool_permissions as permissions
 from human_chat.tool_permissions import PermissionRequest
 from human_chat.tool_registry import RegisteredTool, ToolPolicy, ToolRegistry
 from tests.model_fakes import FakeChatModel
 
 
-@tool
-def read(path: str, offset: int = 0) -> str:
-    """Read a file."""
-    raise AssertionError
+def _registry(executed, *, presets=None):
+    class RecordingExecutor(SandboxExecutor):
+        def select_powershell(self, settings, defaults):
+            return PowerShell(Path("pwsh.exe"), "7.4")
 
+        def run(self, argv, policy, directory, *, env_keys, stdin=b""):
+            if stdin:
+                payload = json.loads(stdin)
+                name, args = payload["tool_name"], payload["arguments"]
+                output = b'{"success":true,"data":"done"}'
+            else:
+                name = "shell"
+                args = {"command": base64.b64decode(argv[-1]).decode("utf-16-le").split("\n", 1)[1]}
+                output = b"done"
+            executed.append((name, args, policy, directory))
+            return CompletedProcess(argv, 0, output, b"")
 
-@tool
-def write(path: str, content: str) -> str:
-    """Write a file."""
-    raise AssertionError
-
-
-@tool
-def shell(command: str) -> str:
-    """Run a command."""
-    raise AssertionError
-
-
-def _registry(executed):
-    def execute(name, args, policy, directory):
-        executed.append((name, args, policy, directory))
-        return "done"
-
-    files = read.model_copy(update={"metadata": {"humanchat_policy": {"requires_confirmation": False}}})
-    command = shell.model_copy(update={"metadata": {"supports_permission_request": True}})
-    edit = write.model_copy(update={"name": "edit"})
-    return ToolRegistry(bind_builtin_tools(ask_user, [files, write, edit, command], execute))
+    files, shell = presets or build_builtin_presets()
+    return ToolRegistry(bind_builtin_tools(ask_user, Settings(), RecordingExecutor(),
+                                           file_defaults=files, shell_defaults=shell))
 
 
 def _call(key, name, **args):
@@ -162,7 +164,8 @@ def test_file_modifications_never_request_a_directory_grant(tmp_path):
     work = tmp_path / "work"
     work.mkdir()
     (work / "actual").touch()
-    calls = [_call(key, name, path=path, content="replacement", purpose="hidden")
+    calls = [_call(key, name, path=path, purpose="hidden", **({"content": "replacement"} if name == "write" else
+                                                         {"old_text": "old", "new_text": "replacement"}))
              for key, name, path in [("1", "edit", "."), ("2", "edit", "absent"),
                                       ("3", "write", "."), ("4", "edit", "actual")]]
     results, _ = _run(_registry(executed), work, calls, lambda req: reviews.append(req) or "reject")
@@ -513,3 +516,142 @@ def test_step_exhaustion_aborts_before_extra_approval(tmp_path):
                      context=context)
     assert len(model.calls) == 2 and reviews == ["allowed"] and len(executed) == 1
     assert executed[0][1]["path"] == str(tmp_path / "allowed")
+
+@pytest.mark.parametrize("writable", [True, False])
+def test_new_protection_during_approval_stops_this_and_next_call(tmp_path, monkeypatch, writable):
+    files, shell = build_builtin_presets()
+    if writable:
+        files = replace(files, workspace=shell.workspace)
+    runs = []
+    registry = _registry(runs, presets=(files, shell))
+    work = tmp_path / "sessions/one"
+    work.mkdir(parents=True)
+    path = work / "protected"
+    path.write_text("keep")
+    call = _call("before", "write", path="protected", content="new", purpose="save")
+    original = permissions._protected_paths
+
+    def change(review):
+        assert ("本次文件授权" in repr(review)) is not writable
+        monkeypatch.setattr(permissions, "_protected_paths", lambda settings: (*original(settings), path))
+        return "approve"
+
+    replies, _ = _run(registry, work, [call], change)
+    assert "权限边界已改变" in replies["before"].content
+    replies, _ = _run(registry, work, [{**call, "id": "later"}], pytest.fail)
+    assert "禁止访问" in replies["later"].content
+    assert not runs and path.read_text() == "keep"
+
+
+@pytest.mark.parametrize("merged", [False, True])
+def test_alias_after_approval_is_not_covered_by_parent_or_default(tmp_path, merged):
+    files, shell = build_builtin_presets()
+    runs = []
+    registry = _registry(runs, presets=(replace(files, workspace=shell.workspace), shell))
+    work = tmp_path / "sessions/one"
+    work.mkdir(parents=True)
+    if merged:
+        parent = tmp_path / "outside"
+        parent.mkdir()
+        target = parent / "item"
+        request = [{"path": str(path), "access": "read_write", "reason": "fixture"} for path in (parent, target)]
+        call = _call("item", "shell", command="run", permission_request={"filesystem": request})
+    else:
+        target = work / "item"
+        call = _call("item", "write", path=str(target), content="replace", purpose="save")
+    target.write_text("keep")
+
+    def redirect(review):
+        assert repr(review).count("本次文件授权") == int(merged)
+        (tmp_path / "alias").hardlink_to(target)
+        return "approve"
+
+    replies, _ = _run(registry, work, [call], redirect)
+    assert replies["item"].status == "error" and "链接" in replies["item"].content
+    assert not runs and target.read_text() == "keep"
+
+
+def test_file_grant_survives_network_projection_but_mixed_request_fails(tmp_path):
+    files, shell = build_builtin_presets()
+    runs, reviews = [], []
+    registry = _registry(runs, presets=(files, replace(shell, allow_public_egress=False)))
+    work = tmp_path / "sessions/one"
+    work.mkdir(parents=True)
+    target = tmp_path / "outside"
+    fs = {"filesystem": [{"path": str(target), "access": "read_write", "reason": "export"}]}
+    net = {"network": {"reason": "download"}}
+    calls = [_call(key, "shell", command="Get-Content -LiteralPath './a'", permission_request=grant)
+             for key, grant in [("fs", fs), ("net", net), ("both", {**fs, **net})]]
+    replies, _ = _run(registry, work, calls, lambda r: reviews.append(r) or "approve")
+    assert [r.tool_call_id for r in reviews] == ["fs"]
+    assert all(replies[k].status == "error" and "permission_request" in replies[k].content for k in ("net", "both"))
+    assert len(runs) == 1 and not runs[0][2].public_egress
+    assert runs[0][2].rule_for(target).access == "read_write"
+    with pytest.raises(permissions.PermissionDenied, match="联网"):
+        permissions.permission_delta(permissions.builtin_policy(
+            Settings(), work, defaults=replace(shell, allow_public_egress=False)
+        ), fs["filesystem"], "download")
+    assert "联网获批后" in prepare_execution_tools(_registry([]), tmp_path).instructions
+
+def test_ceiling_rejects_before_approval_and_process_start(tmp_path, monkeypatch):
+    files, shell = build_builtin_presets()
+    runs = []
+    registry = _registry(runs, presets=(files, replace(shell, documents=AccessBand("read", "read"))))
+    monkeypatch.setattr(permissions, "_known_folder", lambda _: tmp_path)
+    fs = [{"path": str(tmp_path / "doc"), "access": "read_write", "reason": "export"}]
+    call = _call("denied", "shell", command="run", permission_request={"filesystem": fs})
+    replies, _ = _run(registry, tmp_path, [call], pytest.fail)
+    assert "超过权限上限" in replies["denied"].content and not runs
+
+
+def test_exempt_read_rebinds_protection_before_launch(tmp_path, monkeypatch):
+    target = tmp_path / "data"
+    target.write_text("private")
+    runs = []
+    original = permissions._protected_paths
+    boundaries = iter([original(Settings()), (*original(Settings()), target)])
+    monkeypatch.setattr(permissions, "_protected_paths", lambda _: next(boundaries))
+    call = _call("read", "read", path="data", purpose="inspect")
+    replies, _ = _run(_registry(runs), tmp_path, [call], pytest.fail)
+    assert "权限边界已改变" in replies["read"].content and not runs
+
+@pytest.mark.parametrize("binding", ["equivalent", "moved", "unavailable", "public", "stop"])
+def test_rebinds_before_using_a_file_grant(tmp_path, monkeypatch, binding):
+    files, shell = build_builtin_presets()
+    runs = []
+    registry = _registry(runs, presets=(replace(files, documents=files.ordinary), shell))
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    work = tmp_path / "sessions/one"
+    work.mkdir(parents=True)
+    monkeypatch.setattr(permissions, "_known_folder", lambda _: docs)
+    call = _call("a", "write", path="output", content="test", purpose="save")
+
+    def approve(review):
+        if binding == "public":
+            resolve = permissions._bound_path
+            public = Path.home().parent / "Public"
+            monkeypatch.setattr(permissions, "_bound_path", lambda path: docs if path == public else resolve(path))
+        elif binding == "stop":
+            protected = permissions._protected_paths
+            monkeypatch.setattr(permissions, "_protected_paths", lambda settings: (*protected(settings), work / "output"))
+        else:
+            new = {"equivalent": docs / ".." / docs.name, "moved": work, "unavailable": None}[binding]
+            monkeypatch.setattr(permissions, "_known_folder", lambda _: new)
+        return "approve"
+
+    if binding == "stop":
+        def stopped(*, approved):
+            assert approved
+            raise RuntimeError("session stopped")
+
+        with pytest.raises(RuntimeError, match="session stopped"):
+            _run(registry, work, [call], approve, check_start=stopped)
+        assert not runs
+        return
+    replies, _ = _run(registry, work, [call], approve)
+    if binding == "equivalent":
+        assert replies["a"].status == "success" and len(runs) == 1
+        assert runs[0][2].rule_for(work / "output").access == "read_write"
+    else:
+        assert replies["a"].status == "error" and not runs

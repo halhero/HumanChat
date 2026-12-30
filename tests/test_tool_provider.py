@@ -3,13 +3,16 @@ import json
 import sys
 import threading
 from pathlib import Path
+from subprocess import CompletedProcess
 from types import SimpleNamespace
 
 import pytest
 from langchain_core.tools import tool
 
 import human_chat.mcp_provider as mcp
-from human_chat.local_tool_discovery import bind_builtin_tools
+from human_chat.builtin_presets import build_builtin_presets
+from human_chat.local_tool_discovery import _bind_sandbox_entry
+from human_chat.local_tools.file_ops import file_specs
 from human_chat.config import Settings
 from human_chat.mcp_config import McpConfig, McpConfigError, McpServerConfig, load_mcp_config
 from human_chat.mcp_provider import McpAsyncBridge
@@ -64,31 +67,28 @@ def test_bound_builtins_wait_for_call_specific_policy_and_directory(tmp_path):
         raise AssertionError("host action was invoked")
 
     calls = []
-    def execute(name, arguments, policy, directory):
-        calls.append((name, arguments, policy, directory))
-        return "done"
+    class Recorder:
+        def run(self, command, policy, directory, *, stdin, env_keys):
+            payload = json.loads(stdin)
+            calls.append((payload["tool_name"], payload["arguments"], policy, directory))
+            return CompletedProcess(command, 0, b'{"success":true,"data":"done"}', b"")
 
-    ask = demo_tool.model_copy(update={"name": "ask_user"})
-    declarations = [file_action.model_copy(update={"name": name}) for name in ("read", "write", "edit", "shell")]
-    registry = ToolRegistry(bind_builtin_tools(ask, declarations, execute))
-    assert len(registry.registrations()) == 5 and not calls
-    assert registry.get_registration("ask_user").tool is ask
-    assert not registry.get_registration("ask_user").policy.requires_confirmation
-    for entry in registry.registrations()[1:]:
-        assert entry.execution_mode == "sandbox"
-        assert entry.tool.args == file_action.args
+    _, writer, _ = file_specs(build_builtin_presets()[0])
+    entry = _bind_sandbox_entry(file_action, writer, Recorder())
+    assert entry.execution_mode == "sandbox" and entry.tool.args == file_action.args
+    assert not calls and entry.tool.coroutine is None
     graph = StateGraph(dict)
-    graph.add_node("tools", ToolNode([registry.get_registration("write").tool]))
+    graph.add_node("tools", ToolNode([entry.tool]))
     graph.add_edge(START, "tools")
     compiled = graph.compile()
     for i in range(3):
         call_id = str(i)
         directory = tmp_path / call_id
-        record = {"resolved_path": str(directory / "actual"), "write_operation": "create"}
+        record = {"host_args": {"path": str(directory / "actual"), "write_operation": "create"}}
         if i:
             record["effective_policy"] = {"only": call_id}
         message = AIMessage(content="", tool_calls=[{
-            "id": call_id, "name": "write", "args": {"path": "requested", "value": "ok"}}])
+            "id": call_id, "name": entry.name, "args": {"path": "requested", "value": "ok"}}])
         result = compiled.invoke({"messages": [message], "tool_call_states": {call_id: record}},
                                  context={"work_dir": directory})
         reply, = result["messages"]

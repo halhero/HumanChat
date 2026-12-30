@@ -3,9 +3,10 @@
 from contextlib import contextmanager
 from typing import Iterator
 
-from human_chat.config import Settings
 from human_chat.agent.ask_user import ask_user
-from human_chat.local_tool_discovery import bind_builtin_tools, file_tools, shell_tool
+from human_chat.builtin_presets import build_builtin_presets
+from human_chat.config import Settings
+from human_chat.local_tool_discovery import bind_builtin_tools
 from human_chat.logging_config import get_logger
 from human_chat.mcp_config import load_mcp_config
 from human_chat.mcp_provider import McpAsyncBridge, McpToolProvider
@@ -20,11 +21,10 @@ logger = get_logger(__name__)
 def open_tool_registry(settings: Settings) -> Iterator[ToolRegistry]:
     """Publish local tools before scheduling any remote discovery."""
     executor = SandboxExecutor()
-    restricted = file_tools()
-    interpreter = executor.select_powershell(settings)
-    if interpreter is not None:
-        restricted.append(shell_tool(interpreter))
-    registry = ToolRegistry(bind_builtin_tools(ask_user, restricted, executor.execute))
+    file_defaults, shell_defaults = build_builtin_presets()
+    registry = ToolRegistry(bind_builtin_tools(
+        ask_user, settings, executor, file_defaults=file_defaults, shell_defaults=shell_defaults,
+    ))
     if not settings.mcp_enabled:
         yield registry
         return

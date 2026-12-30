@@ -12,11 +12,13 @@ from pathlib import Path
 import pytest
 
 import human_chat.tool_permissions as permissions
+from human_chat.builtin_presets import AccessBand, build_builtin_presets
 from human_chat.config import Settings
 from human_chat.sandbox import SandboxError, _filesystem, mxc_config
 from human_chat.session_workspace import workspace_path
 
 
+FILE, SHELL = build_builtin_presets()
 pytestmark = pytest.mark.skipif(sys.platform != "win32" or not shutil.which("wxc-exec.exe"),
                                  reason="requires Windows and signed MXC on PATH")
 
@@ -83,14 +85,14 @@ def test_probe_has_no_session_and_shell_only_has_its_own(tmp_path):
     for file in files:
         file.write_bytes(b"original")
     for work, expected in [(probe, [b"none", b"none"]), (first, [b"read_write", b"none"])]:
-        policy = permissions.builtin_policy(Settings(), work, shell=True)
+        policy = permissions.builtin_policy(Settings(), work, defaults=SHELL)
         assert _run_probe(tmp_path, policy, ACCESS, *files).stdout.splitlines() == expected
 
 
 def _policy(settings, tmp_path, *rules):
     work = tmp_path / "sessions/one"
     work.mkdir(parents=True, exist_ok=True)
-    base = permissions.builtin_policy(settings, work, shell=False)
+    base = permissions.builtin_policy(settings, work, defaults=FILE)
     return replace(base, rules=(*base.rules, *rules))
 
 
@@ -124,12 +126,17 @@ def test_real_no_exception_under_prohibited_child(tmp_path, folders):
 
 
 @pytest.mark.parametrize("nested", [False, True])
-def test_real_shared_folder_intersection_and_nested_downloads(tmp_path, folders, nested):
+def test_real_shared_folder_intersection_and_nested_downloads(tmp_path, folders, nested, monkeypatch):
     desktop, docs, old = folders
     downloads = desktop / "child" if nested else desktop
     downloads.mkdir(exist_ok=True)
-    policy = _policy(Settings(), tmp_path, permissions.PathRule(desktop, "read", "read"),
-                     permissions.PathRule(downloads, "read_write"))
+    locations = {permissions._FOLDER_IDS["desktop"]: desktop, permissions._FOLDER_IDS["downloads"]: downloads}
+    monkeypatch.setattr(permissions, "_known_folder", locations.get)
+    work = tmp_path / "sessions/one"
+    work.mkdir(parents=True)
+    policy = permissions.builtin_policy(Settings(), work, defaults=replace(
+        FILE, desktop=AccessBand("read", "read"), downloads=SHELL.workspace,
+    ))
     files = (desktop / "one", downloads / "two", docs / "three", old / "four")
     for p in files:
         p.touch()
@@ -161,8 +168,8 @@ def host_port():
 def test_network_preset_and_real_host_loopback_isolation(tmp_path, host_port):
     work = tmp_path / "sessions/one"
     work.mkdir(parents=True)
-    files = permissions.builtin_policy(Settings(), work, shell=False)
-    shell = permissions.builtin_policy(Settings(), work, shell=True)
+    files = permissions.builtin_policy(Settings(), work, defaults=FILE)
+    shell = permissions.builtin_policy(Settings(), work, defaults=SHELL)
     granted = permissions.permission_delta(shell, [], "test").apply_to(shell)
     probe = LOOPBACK_PROBE + "import sys; print(loopback(sys.argv[1]))"
     for base, mode, disabled in [(files, "deny", True), (shell, "deny", False), (granted, "allow", False),
@@ -180,6 +187,22 @@ def test_network_preset_and_real_host_loopback_isolation(tmp_path, host_port):
             assert code.decode() in BLOCKED
 
 
+def test_real_inheritance_and_single_file_grant(tmp_path, monkeypatch):
+    work = tmp_path / "sessions/one"
+    work.mkdir(parents=True)
+    paths = [work / "one", work / "two"]
+    for path in paths:
+        path.touch()
+    monkeypatch.setattr(permissions, "_known_folder", lambda _: work)
+    base = permissions.builtin_policy(Settings(), work, defaults=SHELL)
+    assert _run_probe(tmp_path, base, ACCESS, *paths).stdout.splitlines() == [b"read_write"] * 2
+    explicit = permissions.builtin_policy(Settings(), work, defaults=replace(SHELL, documents=SHELL.ordinary))
+    request = [{"path": str(paths[0]), "access": "read_write", "reason": "one"}]
+    effective = permissions.permission_delta(explicit, request).apply_to(explicit)
+    assert effective.rule_for(work).access == "read"
+    assert _run_probe(tmp_path, effective, ACCESS, *paths).stdout.splitlines() == [b"read_write", b"read"]
+
+
 def test_loaded_env_cannot_be_granted_even_inside_writable_folder(tmp_path, folders, caplog):
     from human_chat.config import PROJECT_ROOT
     from human_chat.settings_editor import SettingsEditor
@@ -194,9 +217,7 @@ def test_loaded_env_cannot_be_granted_even_inside_writable_folder(tmp_path, fold
     assert settings._dotenv_path == private and settings.openai_api_key == key
     work = tmp_path / "sessions/one"
     work.mkdir(parents=True)
-    builtin = permissions.builtin_policy(settings, work, shell=False)
     request = [{"path": str(downloads), "access": "read_write", "reason": "fixture"}]
-    builtin = permissions.permission_delta(builtin, request).apply_to(builtin)
     probe = """
 import sys
 for mode in ("rb", "ab"):
@@ -208,7 +229,13 @@ for mode in ("rb", "ab"):
 with open(sys.argv[2], "wb") as f:
     f.write(b"ok")
 """
-    policy = builtin
+    database = downloads / "private.sqlite"
+    database.write_bytes(b"fixture")
+    settings = settings.model_copy(update={"memory_path": database})
+    base = permissions.builtin_policy(settings, work, defaults=FILE)
+    policy = permissions.permission_delta(base, request).apply_to(base)
+    assert _run_probe(tmp_path, policy, ACCESS, database, other).stdout.splitlines() == [b"none", b"read_write"]
+    assert database.read_bytes() == b"fixture"
     result = _run_probe(tmp_path, policy, probe, private, other)
     assert key.encode() not in result.stdout + result.stderr
     assert result.stdout.splitlines() == [b"denied", b"denied"] and other.read_bytes() == b"ok"

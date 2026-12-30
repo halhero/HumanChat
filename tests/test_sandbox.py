@@ -12,7 +12,13 @@ import pytest
 
 from human_chat.config import Settings
 from human_chat.sandbox import SandboxError, SandboxExecutor
+from human_chat.builtin_presets import build_builtin_presets
+from human_chat.local_tools.file_ops import FILE_ENV_KEYS
+from human_chat.sandbox import SHELL_ENV_KEYS
 from human_chat.tool_permissions import builtin_policy, permission_delta
+
+
+FILE, SHELL = build_builtin_presets()
 
 
 @pytest.fixture
@@ -32,22 +38,22 @@ def test_missing_executor_never_invokes_host(tmp_path, monkeypatch):
     work = tmp_path / "one"
     work.mkdir()
     with pytest.raises(SandboxError, match="未找到 wxc-exec.exe"):
-        SandboxExecutor().run(_python("raise SystemExit"), builtin_policy(Settings(), work, shell=False), work)
+        SandboxExecutor().run(_python("raise SystemExit"), builtin_policy(Settings(), work, defaults=FILE), work, env_keys=FILE_ENV_KEYS)
     assert not list(work.iterdir())
 
 
 def test_real_pipes_and_exit_status(executor, tmp_path):
     work = tmp_path / "one"
     work.mkdir()
-    base = builtin_policy(Settings(), work, shell=False)
+    base = builtin_policy(Settings(), work, defaults=FILE)
     result = executor.run(_python("print(sys.stdin.read());print('error',file=sys.stderr);sys.exit(7)"),
-                          base, work, stdin="测试".encode())
+                          base, work, env_keys=FILE_ENV_KEYS, stdin="测试".encode())
     assert result.returncode == 7 and result.stdout.decode().strip() == "测试"
     assert result.stderr.strip() == b"error"
-    empty = executor.run(_python("pass"), base, work)
+    empty = executor.run(_python("pass"), base, work, env_keys=FILE_ENV_KEYS)
     assert empty.returncode == 0 and empty.stdout == b""
     with pytest.raises(SandboxError, match="启动失败"):
-        executor.run([str(work / "absent.exe")], base, work)
+        executor.run([str(work / "absent.exe")], base, work, env_keys=FILE_ENV_KEYS)
     assert not list(work.iterdir()) and list(tmp_path.iterdir()) == [work]
 
 
@@ -60,14 +66,14 @@ print('{"error":{"message":"CreateProcessW failed"}}', file=sys.stderr)
 sys.exit(-1)
 """)
     with pytest.raises(SandboxError, match="无法确认修改") as error:
-        executor.run(program, builtin_policy(Settings(), work, shell=True), work, shell=True)
+        executor.run(program, builtin_policy(Settings(), work, defaults=SHELL), work, env_keys=SHELL_ENV_KEYS)
     assert "未执行" not in str(error.value) and (work / "marker").exists()
 
 
 def test_real_single_file_grant_never_widens_to_sibling(executor, tmp_path):
     work = tmp_path / "one"
     work.mkdir()
-    base = builtin_policy(Settings(), work, shell=False)
+    base = builtin_policy(Settings(), work, defaults=FILE)
     target = work / "new"
     other = work / "sibling"
     other.write_text("old")
@@ -82,7 +88,7 @@ for name in ('sibling', 'unapproved'):
 """)
     for value in ("create", "replace"):
         grant = permission_delta(base, [{"path": str(target), "access": "read_write", "reason": "test"}])
-        result = executor.run([*program, value], grant.apply_to(base), work)
+        result = executor.run([*program, value], grant.apply_to(base), work, env_keys=FILE_ENV_KEYS)
         assert result.returncode == 0 and result.stdout.splitlines() == [b"denied", b"denied"]
         assert target.read_text() == value and other.read_text() == "old"
         assert not (work / "unapproved").exists()
@@ -94,7 +100,7 @@ def test_real_parallel_temp_lifetimes_and_session_boundary(executor, tmp_path):
     second.mkdir()
     (first / "keep").write_bytes(b"keep")
     original = os.getcwd(), os.getenv("TEMP"), os.getenv("TMP")
-    policy = builtin_policy(Settings(), first, shell=False)
+    policy = builtin_policy(Settings(), first, defaults=FILE)
     program = _python("""
 import json, tempfile, subprocess, time
 from pathlib import Path
@@ -110,7 +116,7 @@ while not Path(sys.argv[1]).exists():
 print(json.dumps([os.getcwd(), str(temp), *child.splitlines()]))
 """)
     with ThreadPoolExecutor(max_workers=2) as threads:
-        runs = {key: threads.submit(executor.run, [*program, key], policy, first) for key in ("a", "b")}
+        runs = {key: threads.submit(executor.run, [*program, key], policy, first, env_keys=FILE_ENV_KEYS) for key in ("a", "b")}
         try:
             deadline = time.monotonic() + 8
             while len(list(first.glob(".tool-*/*"))) < 2 and time.monotonic() < deadline:
@@ -118,7 +124,7 @@ print(json.dumps([os.getcwd(), str(temp), *child.splitlines()]))
             a, b = (next(first.glob(".tool-*/" + key)) for key in ("a", "b"))
             assert a.parent != b.parent
             denied = executor.run(_python("open(sys.argv[1]).read()", a),
-                                  builtin_policy(Settings(), second, shell=False), second)
+                                  builtin_policy(Settings(), second, defaults=FILE), second, env_keys=FILE_ENV_KEYS)
             assert denied.returncode != 0 and b"PermissionError" in denied.stderr
             assert a.read_bytes() == b"active"
             for key, marker in (("a", a), ("b", b)):
