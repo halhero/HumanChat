@@ -89,8 +89,6 @@ def mxc_config(command, policy: PermissionPolicy, cwd: Path, env: dict[str, str]
         "ui": {"disable": not policy.allow_win32k, "clipboard": "none", "injection": False},
         "processContainer": {"ui": {"isolation": "container", "desktopSystemControl": False}},
     }
-    if policy.enumerate_only:
-        config["processContainer"]["filesystem"] = {"enumeratePaths": list(map(str, policy.enumerate_only))}
     return config
 
 

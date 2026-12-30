@@ -2,11 +2,9 @@
 
 import ctypes
 import os
-import shutil
 import stat
 from dataclasses import dataclass, replace
 from pathlib import Path
-from uuid import UUID
 
 from human_chat.config import PROJECT_ROOT, Settings
 from human_chat.memory.resources import memory_sidecar_path
@@ -53,7 +51,6 @@ class PermissionPolicy:
     private_roots: tuple[tuple[Path, tuple[Path, ...]], ...] = ()
     allow_public_egress: bool = False
     public_egress: bool = False
-    enumerate_only: tuple[Path, ...] = ()
     allow_win32k: bool = False
 
     def __post_init__(self):
@@ -61,8 +58,6 @@ class PermissionPolicy:
         # parent. Never emit such exceptions beneath a mandatory prohibition.
         rules = merge_rules(self.rules)
         object.__setattr__(self, "rules", tuple(r for r in rules if not self.prohibited(r.path)))
-        if any(self.prohibited(p) for p in self.enumerate_only):
-            raise PermissionDenied("运行依赖与禁止路径冲突")
 
     def prohibited(self, target: Path) -> bool:
         return any(target.is_relative_to(p) for p in self.denied) or any(
@@ -143,98 +138,6 @@ def builtin_policy(settings: Settings, work_dir: Path, *, shell: bool, temp_dir:
         allow_win32k=shell,
     )
     return policy.with_temp(temp_dir) if temp_dir is not None else policy
-
-
-_MCP_FOLDERS = (
-    ("B4BFCC3A-DB2C-424C-B029-7FE99A87C641", "read"),         # Desktop
-    ("FDD39AD0-238F-46AF-ADB4-6C85480369C7", "read"),         # Documents
-    ("374DE290-123F-4565-9164-39C4925E467B", "read_write"),   # Downloads
-)
-
-
-def _known_folder(folder_id: str) -> Path | None:
-    result = ctypes.c_wchar_p()
-    try:
-        status = ctypes.windll.shell32.SHGetKnownFolderPath(
-            UUID(folder_id).bytes_le, 0, None, ctypes.byref(result),
-        )
-        if status == 0 and result.value:
-            directory = resolve_target(result.value)
-            if directory.is_dir():
-                return directory.resolve(strict=True)
-        return None
-    finally:
-        ctypes.windll.ole32.CoTaskMemFree(result)
-
-
-def _python_dependencies(program: Path) -> tuple[list[Path], tuple[Path, ...]]:
-    base = program.parent
-    dependencies = []
-    enumerate_only = ()
-    # A Windows venv launcher uses pyvenv.cfg to find the base interpreter.
-    venv = base.parent
-    cfg = venv / "pyvenv.cfg"
-    if base.name.lower() == "scripts" and cfg.is_file():
-        for line in cfg.read_text(encoding="utf-8").splitlines():
-            key, sep, value = line.partition("=")
-            if sep and key.strip().lower() == "home":
-                base = resolve_target(value.strip())
-                break
-        else:
-            raise PermissionDenied("本地 MCP 的 pyvenv.cfg 缺少 home")
-        dependencies.extend([cfg, venv / "Lib", base / "python.exe"])
-        enumerate_only = (base,)
-    if not (base / "Lib/encodings/__init__.py").is_file():
-        raise PermissionDenied("无法确认本地 MCP 的 Python 运行库目录")
-    dependencies.extend([base / "Lib", base / "DLLs"])
-    for pattern in ("python3*.dll", "vcruntime*.dll", "zlib.dll"):
-        dependencies.extend(path for path in base.glob(pattern) if path.is_file())
-    # Conda keeps the native imports of _ssl, _hashlib and _ctypes outside DLLs.
-    if (base / "conda-meta/history").is_file():
-        for name in ("libssl-3-x64.dll", "libcrypto-3-x64.dll", "ffi.dll"):
-            library = base / "Library/bin" / name
-            if library.is_file():
-                dependencies.append(library)
-                # Windows checks the search directory before loading a DLL.
-                # A venv already lists the base tree via its launcher rule.
-                if not enumerate_only:
-                    enumerate_only = (library.parent,)
-    return dependencies, enumerate_only
-
-
-def stdio_policy(settings: Settings, program: Path, temp: Path, *, npm: Path | None = None) -> PermissionPolicy:
-    """Only executable dependencies and the three selected folders, never cwd or arguments."""
-    home = Path.home()
-    rules = []
-    for folder_id, access in _MCP_FOLDERS:
-        directory = _known_folder(folder_id)
-        if directory is not None:
-            rules.append(PathRule(directory, access, access))
-    dependencies = [program]
-    enumerate_only = ()
-    if program.name.lower() == "python.exe":
-        libraries, enumerate_only = _python_dependencies(program)
-        dependencies.extend(libraries)
-    if npm is not None:
-        dependencies.append(npm)
-        # npm's Windows shims look up node.exe again. Never let a service's
-        # PATH (or an implicit current-directory lookup) grant directory listing.
-        default_npx = shutil.which("npx.cmd", mode=os.F_OK)
-        if default_npx and Path(default_npx).resolve().parent.samefile(program.parent):
-            enumerate_only = (program.parent,)
-    rules.extend(PathRule(path, "read", "read") for path in dependencies)
-    policy = PermissionPolicy(
-        rules=tuple(rules), default_access="none", public_egress=True,
-        denied=(*_protected_paths(settings), workspace_root()),
-        private_roots=((home.parent, (home,)), (mcp_run_root(), (temp,))),
-        enumerate_only=enumerate_only,
-        allow_win32k=True,
-    )
-    for path in dependencies:
-        policy.rule_for(path)
-        if path.resolve(strict=True) != path:
-            raise PermissionDenied("无法限定本地 MCP 运行依赖链接的授权范围")
-    return policy.with_temp(temp)
 
 
 def _check_account_access(path: Path, access: str, directory: bool) -> None:

@@ -399,63 +399,37 @@ HUMANCHAT_MCP_ENABLED="true"
 HUMANCHAT_MCP_CONFIG_PATH="config/mcp_servers.json"
 ```
 
-On Windows, install Microsoft's [MXC](https://github.com/microsoft/mxc) separately
-for local stdio MCP and the restricted file/shell executors. Put the directory
-containing `wxc-exec.exe` on the backend process's `PATH`. Restart the terminal
-or IDE that launches HumanChat. From that same environment check
-`where.exe wxc-exec.exe` and `wxc-exec.exe --probe` (tested with 1.2.0).
-HumanChat does not install it or fall back to host execution. Without it,
-local stdio discovery and restricted tools fail; text chat and address-based
-MCP do not require MXC. File calls return errors with the original call ID if
-MXC is missing. A directory added to a test process's PATH does not configure
-the backend. The startup probe tries PowerShell 7 before Windows PowerShell
-5.1. If neither succeeds, only `shell` is omitted. On 5.1 the session directory
-is mounted as the process-local `HCWork:` drive; use
-`(Get-Location).ProviderPath` for the physical path when calling native programs.
+**Before upgrading, review every enabled local command.** MCP is off by
+default and both examples are explicitly disabled. When MCP is on, omitting
+`enabled` for a service enables it. Local stdio services now run directly
+as the backend account, **not** inside MXC. Discovery (including a possible
+retry) already runs code before any business approval. In particular,
+`npx -y` may download and run packages. Only configure trusted programs.
+Each approved call uses a fresh session and temporary directory. Refusing a
+call prevents that invocation; it cannot undo discovery. Remote connections
+retain their existing transport.
 
-File workers keep Win32k disabled, including after a file grant. PowerShell
-(including probes) and local stdio MCP (including discovery and retries)
-can initialize Windows UI components and create windows inside the container.
-This does not grant access to host windows, clipboard, input injection or
-desktop controls. A one-call network or file grant cannot change this policy.
+The filesystem example needs Node/npm and an accessible absolute
+`HUMANCHAT_MCP_FILESYSTEM_ROOT`. HumanChat starts the `node.exe` and
+`node_modules/npm/bin/npx-cli.js` adjacent to the selected `npx.cmd`, not
+a general batch shell. For Python, configure the intended interpreter.
+Relative working directories resolve against the configuration directory.
 
-The disabled filesystem example needs an installed Node/npm distribution
-including `npx.cmd` and `HUMANCHAT_MCP_FILESYSTEM_ROOT` set to an accessible
-absolute directory. HumanChat uses the adjacent `node.exe` and
-`node_modules/npm/bin/npx-cli.js`, not a general batch shell. Arguments do
-not grant access. A working host command is not proof that the restricted
-process can start. For example, Node resolving the script's real path may
-require inaccessible parent directories. A server that supports it can
-explicitly pass `--preserve-symlinks-main` to Node before its entry script.
+On Windows install Microsoft's [MXC](https://github.com/microsoft/mxc)
+separately for **built-in file tools and PowerShell**. Put the directory
+containing `wxc-exec.exe` on the backend process's `PATH`. Restart the
+terminal or IDE launching HumanChat, then check `where.exe wxc-exec.exe`
+and `wxc-exec.exe --probe` (tested with 1.2.0). HumanChat never runs
+these built-ins on the host as a fallback. Missing MXC causes file errors
+with the original call ID. Startup probes PowerShell 7 then 5.1; if neither
+works only `shell` is omitted. On 5.1 the session directory is mounted as
+the process-local `HCWork:` drive; use `(Get-Location).ProviderPath` for
+the physical path when calling native programs.
 
-On Windows, npm package shims locate `node.exe` again. Only the standard
-`npx.cmd` selected by the backend's own PATH gets permission to list its
-installation directory. This does not grant directory-wide file reads or
-writes. A service-specific PATH pointing elsewhere cannot opt into this
-permission. Direct Node scripts do not receive it either.
-
-If Node reports `EPERM` resolving a parent of the npm entry point or its
-modules, a compatible service can explicitly add the following to its
-`connection` object. This changes how Node resolves symbolic links for that
-service and its children; HumanChat does not set these options globally.
-
-```json
-"env": { "NODE_OPTIONS": "--preserve-symlinks-main --preserve-symlinks" }
-```
-
-For a Conda Python installation (including a virtual environment based on
-it), the launcher grants read access to the installed `libssl-3-x64.dll`,
-`libcrypto-3-x64.dll` and `ffi.dll` under that interpreter's `Library/bin`.
-The Windows loader also needs to list that directory. Direct Conda launches
-allow listing only that directory for these imports; a venv launcher already
-lists its base tree. Neither grants read access to unrelated DLLs.
-
-Enable only trusted local servers. Discovery and its possible retry start
-the service before any tool approval. Its preset allows reading Desktop and
-Documents, writing Downloads, and public outbound connections. Each approved
-business call starts a fresh restricted service. Rejecting a call prevents
-that invocation, not the earlier discovery. Remote servers use their own
-transport and do not run under this local policy.
+Built-in file workers keep Win32k disabled. PowerShell (including probes)
+can initialize UI components inside the container. Neither grants host
+desktop control, clipboard or input injection. Per-call grants do not
+change that isolation.
 
 Local tools are ready first. Enabled MCP servers publish into the same running registry
 as each finishes; a failed connection is retried once after ten seconds. Tool names are prefixed with the server

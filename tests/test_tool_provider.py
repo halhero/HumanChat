@@ -281,8 +281,7 @@ def test_removed_policy_is_invalid_even_on_disabled_service(tmp_path, scope):
             pytest.fail("MCP startup accepted a removed policy field")
 
 
-def test_local_stdio_mcp_adapter_discovers_and_invokes_real_proxy(tmp_path, monkeypatch):
-    monkeypatch.setattr("human_chat.tool_permissions._known_folder", lambda _: None)
+def test_local_stdio_mcp_adapter_discovers_and_invokes_real_proxy(tmp_path):
     server_code = (
         "from mcp.server.fastmcp import FastMCP\n"
         "from mcp.types import ToolAnnotations\n"

@@ -84,14 +84,14 @@ def _executor(registry, model, *, step, limit, static=False, saver=None):
     )
 
 
-def _run(registry, work, calls, decide, *, saver=None, limit=20, static=False, next_calls=None):
+def _run(registry, work, calls, decide, *, saver=None, limit=20, static=False, next_calls=None, check_start=None):
     work.mkdir(exist_ok=True)
     batches = [calls] if next_calls is None else [calls, next_calls]
     model = FakeChatModel([*(AIMessage(content="", tool_calls=batch) for batch in batches), AIMessage(content="done")])
     initial = prepare_execution_tools(registry, work)
     agent = _executor(registry, model, step=False, limit=limit, static=static, saver=saver)
     context = {"work_dir": work, "initial_tools": initial, "request_approval": decide,
-               "check_start": lambda *, approved: None}
+               "check_start": check_start or (lambda *, approved: None)}
     config = {"configurable": {"thread_id": "call-test"}}
     result = agent.invoke({"messages": [SystemMessage(content=initial.instructions), HumanMessage(content="test")]},
                           config, context=context)

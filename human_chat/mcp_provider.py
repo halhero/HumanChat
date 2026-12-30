@@ -31,7 +31,7 @@ from langchain_core.tools import InjectedToolArg
 
 from human_chat.config import Settings
 from human_chat.logging_config import get_logger
-from human_chat.sandbox import SandboxError
+from human_chat.mcp_stdio import McpLaunchError, discover_stdio_tools
 from human_chat.mcp_config import (
     McpConfigError,
     McpServerConfig,
@@ -84,7 +84,7 @@ def _merge_mcp_result(content, artifact):
 def _transport_failure(error):
     from mcp.shared.exceptions import McpError
 
-    if isinstance(error, SandboxError):
+    if isinstance(error, McpLaunchError):
         return f"本地 MCP 启动失败，未执行：{error}"
     # The SDK opens transports inside AnyIO task groups. Do not treat an
     # unrelated programming error or a graph control signal as a tool result.
@@ -385,8 +385,7 @@ class McpToolProvider:
         """使用官方 Adapter 连接一个 Server 并获取 LangChain 工具对象。"""
 
         if connection["transport"] == "stdio":
-            from human_chat.mcp_stdio import discover_stdio_tools
-            return await discover_stdio_tools(self._settings, connection, server_name, client_class)
+            return await discover_stdio_tools(connection, server_name, client_class)
 
         client = client_class(
             {server_name: connection},
@@ -448,7 +447,7 @@ class McpToolProvider:
                 else:
                     result = self._bridge.run(call, timeout=timeout,
                                               operation=f"MCP 工具 '{server_name}:{original_name}' 调用")
-            except (ExceptionGroup, McpError, SandboxError, RuntimeError, ResponseValidationError,
+            except (ExceptionGroup, McpError, RuntimeError, ResponseValidationError,
                     httpx.HTTPError, OSError, EOFError,
                     anyio.EndOfStream, anyio.BrokenResourceError, anyio.ClosedResourceError) as exc:
                 if runtime is None:  # Direct invocation outside ToolNode has no call ID.
