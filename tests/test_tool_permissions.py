@@ -52,6 +52,23 @@ def test_file_and_command_share_target_but_not_defaults(workspace, tmp_path):
             resolve_target(path)
 
 
+def test_inheritance_does_not_create_a_read_only_boundary(workspace, tmp_path):
+    parent = tmp_path / "reports"
+    docs = parent / "Documents"
+    docs.mkdir(parents=True)
+    base = builtin_policy(Settings(), workspace, shell=True)
+    assert base.rule_for(workspace).access == "read_write"
+    inherited = permission_delta(base, [_ask(parent)])
+    assert docs not in inherited.filesystem[0].exceptions
+    assert inherited.apply_to(base).rule_for(docs / "file").access == "read_write"
+
+    explicit = replace(base, rules=(*base.rules, PathRule(docs, "read"), PathRule(workspace, "read")))
+    assert explicit.rule_for(workspace).access == "read"
+    restricted = permission_delta(explicit, [_ask(parent)])
+    assert docs in restricted.filesystem[0].exceptions
+    assert restricted.apply_to(explicit).rule_for(docs / "file").access == "read"
+
+
 def test_intersection_nearest_rule_and_child_exception(workspace, tmp_path):
     folder = tmp_path / "reports"
     folder.mkdir()
